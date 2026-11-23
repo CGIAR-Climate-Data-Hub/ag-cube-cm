@@ -1,7 +1,7 @@
 {
   "title": "ag-cube-cm: spatial process-based crop model orchestration on climate and soil datacubes",
   "upload_type": "software",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "<p><strong>ag-cube-cm</strong> is a Python package for running process-based crop models over spatial domains. It reads climate and soil datacubes (CF-compliant NetCDF or Zarr), runs pixel-level simulations in parallel and produces gridded yield maps (grain yield, kg/ha) across planting windows, years and space.</p><p>Supported crop models:</p><ul><li><strong>DSSAT</strong>: maize, wheat, rice, soybean and other crops (bundled binary for Linux and Windows).</li><li><strong>CAF2021</strong>: agroforestry model for coffee under shade trees.</li><li><strong>SIMPLE</strong>: generic single-crop model.</li><li><strong>Banana-N</strong>: banana growth and nitrogen dynamics.</li></ul><p>ag-cube-cm is the crop-modelling layer of a two-package workflow with <a href=\"https://github.com/CGIAR-Climate-Data-Hub/aggeodata\">aggeodata</a>, which downloads CHIRPS, CHIRTS, AgERA5, NASA POWER and SoilGrids data and builds the input datacubes. Simulations are configured with a validated YAML file and can be run from the command line, from Python or through an MCP server for AI agents.</p><p>The package powers the <a href=\"https://cgiar-climate-data-hub.github.io/skills/skills/spatial-crop-modeler/\">spatial-crop-modeler</a> AI agent skill of the CGIAR Climate Data Hub, developed in collaboration with AgWise (CGIAR Sustainable Farming Program) to make spatial crop modelling possible from simple prompts.</p>",
   "creators": [
     {
