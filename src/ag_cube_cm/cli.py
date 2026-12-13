@@ -439,7 +439,7 @@ simulation:
   max_pixels:   null
   feature:      Comayagua
   adm_level:    2
-  tav_amp:      season    # or 'record': TAV/AMP from the full weather record
+  tav_amp:      record    # TAV/AMP from the full weather record; 'season' = from each season
 
 crop:
   name:      Maize
