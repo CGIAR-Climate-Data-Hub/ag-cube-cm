@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict
 
+import numpy as np
 import pandas as pd
 import xarray as xr
 from pyproj import Transformer
@@ -68,23 +69,22 @@ class DSSATModel(CropModel):
         """
         return self._MATURITY_DAYS.get(self.crop, 120)
 
-    def prepare_inputs(self, weather_slice: xr.Dataset, soil_slice: xr.Dataset,
-                       elevation: float = -99.0) -> None:
-        """
-        Convert Xarray slices into strict DSSAT Fortran formats inside the
-        isolated working directory.
+    #: Columns of a per-cell table that are bookkeeping, not model input.
+    _TABLE_ID_COLUMNS = ("cell_id", "n_valid")
 
-        Parameters
-        ----------
-        elevation : float
-            Site elevation in metres (written to .WTH header).  Pass -99 when
-            no DEM is available.
-        """
-        if not self.working_dir:
-            raise RuntimeError("Working directory not setup. Call setup_working_directory() first.")
+    @staticmethod
+    def weather_frame(weather: xr.Dataset | pd.DataFrame) -> pd.DataFrame:
+        """Weather as a DataFrame in DSSAT names and units, NaN rows dropped.
 
-        df_wth = weather_slice.to_dataframe().reset_index().dropna()
-        df_sol = soil_slice.to_dataframe().reset_index().dropna()
+        Accepts an xarray slice (with_cubes) or a per-cell table with a
+        ``date`` column (on_demand). CF names are renamed to the writer's
+        names; Kelvin and J m-2 d-1 are converted when the values show them.
+        """
+        if isinstance(weather, pd.DataFrame):
+            df_wth = weather.drop(columns=list(DSSATModel._TABLE_ID_COLUMNS),
+                                  errors="ignore").dropna()
+        else:
+            df_wth = weather.to_dataframe().reset_index().dropna()
 
         # Accept CF variable names produced by aggeodata and rename to DSSAT-expected names.
         # This allows using aggeodata datacubes directly without a manual renaming step.
@@ -96,27 +96,6 @@ class DSSATModel(CropModel):
         }
         df_wth = df_wth.rename(columns={k: v for k, v in _cf_aliases.items() if k in df_wth.columns})
 
-        # Extract coordinates for header files — reproject to WGS84 if needed
-        raw_y = float(df_sol['y'].iloc[0]) if 'y' in df_sol.columns else 0.0
-        raw_x = float(df_sol['x'].iloc[0]) if 'x' in df_sol.columns else 0.0
-        src_crs = None
-        try:
-            src_crs = soil_slice.rio.crs
-        except Exception:
-            pass
-
-        # Explicit CRS check: to_epsg() returns None for non-EPSG projections like
-        # IGH (SoilGrids native). Treat None as "definitely not 4326" and reproject.
-        needs_reproject = False
-        if src_crs is not None:
-            src_epsg = src_crs.to_epsg()
-            needs_reproject = (src_epsg != 4326)
-        if needs_reproject:
-            transformer = Transformer.from_crs(src_crs, "EPSG:4326", always_xy=True)
-            lon, lat = transformer.transform(raw_x, raw_y)
-        else:
-            lat, lon = raw_y, raw_x
-
         # Unit conversions
         # Temperatures: Kelvin → Celsius (AgERA5 delivers in K)
         for temp_col in ['tmin', 'tmax']:
@@ -127,9 +106,93 @@ class DSSATModel(CropModel):
             if _srad_col in df_wth.columns and df_wth[_srad_col].mean() > 10000:
                 df_wth[_srad_col] = df_wth[_srad_col] / 1e6
                 break
+        return df_wth
+
+    @staticmethod
+    def tav_amp(df_wth: pd.DataFrame) -> tuple[float, float]:
+        """TAV and AMP for the .WTH header from a DSSAT-unit weather frame.
+
+        TAV is the mean daily temperature; AMP half the range of the monthly
+        means. 20.0 / 5.0 when temperatures are missing.
+        """
+        tav, amp = 20.0, 5.0
+        if 'tmax' in df_wth.columns and 'tmin' in df_wth.columns and len(df_wth):
+            tmean = (df_wth['tmax'] + df_wth['tmin']) / 2
+            tav = tmean.mean()
+            # Simple AMP approximation
+            monthly_mean = tmean.groupby(pd.to_datetime(df_wth['date']).dt.month).mean()
+            amp = (monthly_mean.max() - monthly_mean.min()) / 2
+        return float(tav), float(amp)
+
+    def record_tav_amp(self, weather: xr.Dataset | pd.DataFrame) -> tuple[float, float]:
+        """TAV / AMP from a pixel's full weather record (``tav_amp_from: record``)."""
+        return self.tav_amp(self.weather_frame(weather))
+
+    def prepare_inputs(self, weather_slice: xr.Dataset | pd.DataFrame,
+                       soil_slice: xr.Dataset | pd.DataFrame,
+                       elevation: float = -99.0,
+                       lat: float | None = None, lon: float | None = None,
+                       tav: float | None = None, amp: float | None = None) -> None:
+        """
+        Convert weather and soil into strict DSSAT Fortran formats inside the
+        isolated working directory.
+
+        Parameters
+        ----------
+        weather_slice : xarray.Dataset | pandas.DataFrame
+            One pixel's weather: an xarray slice (with_cubes), or a per-cell
+            table ``date, tasmax, tasmin, pr, rsds`` (on_demand).
+        soil_slice : xarray.Dataset | pandas.DataFrame
+            One pixel's soil profile: an xarray slice, or a per-cell table
+            ``depth, <SoilGrids variables>`` in ISRIC's mapped units.
+        elevation : float
+            Site elevation in metres (written to .WTH header).  Pass -99 when
+            no DEM is available.
+        lat, lon : float | None
+            Site coordinates (EPSG:4326). Taken from the soil slice when None.
+        tav, amp : float | None
+            .WTH header TAV / AMP. Computed from the weather written when None.
+        """
+        if not self.working_dir:
+            raise RuntimeError("Working directory not setup. Call setup_working_directory() first.")
+
+        df_wth = self.weather_frame(weather_slice)
+        if isinstance(soil_slice, pd.DataFrame):
+            df_sol = soil_slice.drop(columns=list(self._TABLE_ID_COLUMNS),
+                                     errors="ignore").dropna()
+            if 'depth' in df_sol.columns:
+                # Layers top-down, whatever order the table came in.
+                bottom = df_sol['depth'].map(
+                    lambda d: int(str(d).split('-')[-1]) if isinstance(d, str) else int(d))
+                df_sol = df_sol.assign(_bottom=bottom).sort_values('_bottom').drop(
+                    columns='_bottom')
+        else:
+            df_sol = soil_slice.to_dataframe().reset_index().dropna()
+
+        if lat is None or lon is None:
+            # Extract coordinates for header files — reproject to WGS84 if needed
+            raw_y = float(df_sol['y'].iloc[0]) if 'y' in df_sol.columns else 0.0
+            raw_x = float(df_sol['x'].iloc[0]) if 'x' in df_sol.columns else 0.0
+            src_crs = None
+            try:
+                src_crs = soil_slice.rio.crs
+            except Exception:
+                pass
+
+            # Explicit CRS check: to_epsg() returns None for non-EPSG projections like
+            # IGH (SoilGrids native). Treat None as "definitely not 4326" and reproject.
+            needs_reproject = False
+            if src_crs is not None:
+                src_epsg = src_crs.to_epsg()
+                needs_reproject = (src_epsg != 4326)
+            if needs_reproject:
+                transformer = Transformer.from_crs(src_crs, "EPSG:4326", always_xy=True)
+                lon, lat = transformer.transform(raw_x, raw_y)
+            else:
+                lat, lon = raw_y, raw_x
 
         if not df_wth.empty:
-            self._write_wth(df_wth, lat, lon, elevation)
+            self._write_wth(df_wth, lat, lon, elevation, tav=tav, amp=amp)
             # Auto-detect NYERS: seasons that fit between planting year and last weather year.
             # Config can override via number_years; 0 or None triggers auto-detection.
             cfg_nyers = getattr(self.config.GENERAL_INFO, 'number_years', None)
@@ -168,12 +231,11 @@ class DSSATModel(CropModel):
 
         self._write_mzx(lat, lon)
 
-    def _write_wth(self, df_wth: pd.DataFrame, lat: float, lon: float,
-                   elevation: float = -99.0) -> None:
-        """
-        Write the .WTH file with strict Fortran 0-padded spacing.
-        Maintains the exact column spacing required by DSSAT.
-        Groups by year to write annual weather files.
+    def _fill_gaps(self, df_wth: pd.DataFrame) -> pd.DataFrame:
+        """Sort by date and fill missing days by linear interpolation.
+
+        Gaps (e.g. from sidecar files corrupting the download index) cause
+        DSSAT to force-harvest on the first missing date.
         """
         # DSSAT requires strictly chronological rows — sort by date first.
         df_wth = df_wth.copy()
@@ -183,9 +245,6 @@ class DSSATModel(CropModel):
         df_wth['_date_parsed'] = pd.to_datetime(df_wth['date'])
         df_wth = df_wth.sort_values('_date_parsed')
 
-        # Fill any missing days so DSSAT never hits a gap mid-season.
-        # Gaps (e.g. from sidecar files corrupting the download index) cause
-        # DSSAT to force-harvest on the first missing date.
         full_range = pd.date_range(df_wth['_date_parsed'].min(),
                                    df_wth['_date_parsed'].max(), freq='D')
         n_missing = len(full_range) - len(df_wth)
@@ -212,39 +271,58 @@ class DSSATModel(CropModel):
                     "[Pixel %s] Filled %d missing weather day(s) via interpolation.",
                     getattr(self, 'pixel_id', '?'), n_missing,
                 )
+        return df_wth
 
+    def season_tav_amp(self, weather: xr.Dataset | pd.DataFrame) -> tuple[float, float]:
+        """TAV / AMP exactly as ``_write_wth`` derives them from *weather*."""
+        return self.tav_amp(self._fill_gaps(self.weather_frame(weather)))
+
+    def _write_wth(self, df_wth: pd.DataFrame, lat: float, lon: float,
+                   elevation: float = -99.0, tav: float | None = None,
+                   amp: float | None = None) -> None:
+        """
+        Write the .WTH file with strict Fortran 0-padded spacing.
+        Maintains the exact column spacing required by DSSAT.
+        Groups by year to write annual weather files.
+        """
+        df_wth = self._fill_gaps(df_wth)
         df_wth['_year'] = pd.to_datetime(df_wth['date']).dt.year
 
-        # Calculate Long-Term Average Temp (TAV) and Amplitude (AMP)
-        tav = 20.0
-        amp = 5.0
-        if 'tmax' in df_wth.columns and 'tmin' in df_wth.columns:
-            tav = ((df_wth['tmax'] + df_wth['tmin']) / 2).mean()
-
-            # Simple AMP approximation
-            df_wth = df_wth.copy()
-            df_wth['month'] = pd.to_datetime(df_wth['date']).dt.month
-            monthly_mean = ((df_wth['tmax'] + df_wth['tmin']) / 2).groupby(df_wth['month']).mean()
-            amp = (monthly_mean.max() - monthly_mean.min()) / 2
+        # Long-Term Average Temp (TAV) and Amplitude (AMP): from the weather
+        # written here unless the caller supplies them (tav_amp_from: record).
+        if tav is None or amp is None:
+            tav, amp = self.tav_amp(df_wth)
 
         elev_str = f"{int(elevation):5d}" if elevation != -99.0 else "  -99"
 
-        for yr, group in df_wth.groupby('_year'):
+        def _col(*names: str) -> np.ndarray:
+            for n in names:
+                if n in df_wth.columns:
+                    return df_wth[n].to_numpy(dtype=object)
+            return np.full(len(df_wth), -99.0, dtype=object)
+
+        # Columns resolved once and formatted row by row from arrays — the same
+        # format specs as before, without the cost of iterrows.
+        days = pd.to_datetime(df_wth['date']).dt.strftime("%Y%j").to_numpy()
+        tmax, tmin = _col('tmax'), _col('tmin')
+        rain = _col('precipitation', 'rain')
+        srad = _col('solar_radiation', 'srad')
+        years = df_wth['_year'].to_numpy()
+
+        for yr in pd.unique(years):
+            idx = np.flatnonzero(years == yr)
             yy = str(yr)[2:]
             file_path = self.working_dir / f"WTHE{yy}01.WTH"
+            rows = "".join(
+                f"{days[i]:>7} {tmax[i]:5.1f} {tmin[i]:5.1f} {rain[i]:5.1f} {srad[i]:5.1f}\n"
+                for i in idx
+            )
             with open(file_path, "w") as f:
                 f.write(f"$WEATHER DATA : WTHE\n\n")
                 f.write("@ INSI      LAT     LONG  ELEV   TAV   AMP REFHT WNDHT  CCO2\n")
                 f.write(f"  WTHE {lat:8.3f} {lon:8.3f} {elev_str} {tav:5.1f} {amp:5.1f}   -99   -99      \n")
                 f.write("@  DATE  TMAX  TMIN  RAIN  SRAD\n")
-                for _, row in group.iterrows():
-                    yyyyjjj = pd.to_datetime(row['date']).strftime("%Y%j")
-                    srad = row.get('solar_radiation', row.get('srad', -99.0))
-                    tmax = row.get('tmax', -99.0)
-                    tmin = row.get('tmin', -99.0)
-                    rain = row.get('precipitation', row.get('rain', -99.0))
-                    # Write row with strict Fortran spacing and matching DSSATTools order
-                    f.write(f"{yyyyjjj:>7} {tmax:5.1f} {tmin:5.1f} {rain:5.1f} {srad:5.1f}\n")
+                f.write(rows)
 
     def _write_sol(self, df_sol: pd.DataFrame, lat: float, lon: float) -> None:
         """
@@ -344,34 +422,46 @@ class DSSATModel(CropModel):
         """
         Generate the experiment (.MZX) file matching the legacy KEAG8104 template format.
         """
+        planting_date_val = getattr(self.config.MANAGEMENT, 'planting_date', None)
+        planting_date = str(planting_date_val) if planting_date_val is not None else '2000-01-01'
+        self._write_xfile(lat, lon, [datetime.strptime(planting_date, '%Y-%m-%d')],
+                          self._nyers)
+
+    def _write_xfile(self, lat: float, lon: float, pdates: list, nyers: int) -> None:
+        """Write the experiment file with one treatment per planting date.
+
+        Every treatment has its own initial conditions, planting, fertiliser,
+        harvest and simulation-control level (start 30 days before its
+        sowing), and the field level of its start year's weather station. With
+        a single date the file is the one-treatment file written before.
+        """
         self.exp_filename = f"EXPS0001.{self.crop_code}X"
         file_path = self.working_dir / self.exp_filename
 
-        planting_date_val = getattr(self.config.MANAGEMENT, 'planting_date', None)
-        planting_date = str(planting_date_val) if planting_date_val is not None else '2000-01-01'
-        pdate = datetime.strptime(planting_date, '%Y-%m-%d')
-        pdate_str = pdate.strftime("%y%j")
-        plname = pdate.strftime("%d-%b")
-
-        # Simulation start = 1 month before planting
-        sdate = (pdate - timedelta(days=30)).strftime("%y%j")
-        # Harvest reference date = planting + crop-specific maturity days.
-        # HARVS=R means DSSAT harvests at physiological maturity, not on this date,
-        # but the field must still be parseable.
         maturity_days = self._get_maturity_days()
-        hdate = (pdate + timedelta(days=maturity_days)).strftime("%y%j")
-        # Planting window ± 3 days for automatic management
-        pfrst = (pdate - timedelta(days=3)).strftime("%y%j")
-        plast = (pdate + timedelta(days=3)).strftime("%y%j")
-
-        wsta_id = "WTHE" + sdate[:2] + "01"
-
         fert_apps = getattr(self.config.MANAGEMENT, 'fertilizer_schedule', [])
         has_fert = bool(fert_apps)
-        mf_flag = 1 if has_fert else 0
-        nyers = self._nyers  # set by prepare_inputs from weather-data span
-
         crop_module = self._CROPS_MODULES.get(self.crop, "MZCER")
+
+        trts = []
+        for pdate in pdates:
+            pdate = datetime(pdate.year, pdate.month, pdate.day)
+            sdate = (pdate - timedelta(days=30)).strftime("%y%j")     # 1 month before
+            trts.append({
+                "pdate": pdate,
+                "pdate_str": pdate.strftime("%y%j"),
+                "plname": pdate.strftime("%d-%b"),
+                "sdate": sdate,
+                # HARVS=R harvests at maturity; HDATE must still parse.
+                "hdate": (pdate + timedelta(days=maturity_days)).strftime("%y%j"),
+                # Planting window ± 3 days for automatic management
+                "pfrst": (pdate - timedelta(days=3)).strftime("%y%j"),
+                "plast": (pdate + timedelta(days=3)).strftime("%y%j"),
+                "wsta": "WTHE" + sdate[:2] + "01",
+            })
+        stations = list(dict.fromkeys(t["wsta"] for t in trts))
+        for t in trts:
+            t["fl"] = stations.index(t["wsta"]) + 1
 
         with open(file_path, "w") as f:
             f.write(f"*EXP.DETAILS: EXPS0001{self.crop_code} SIMULATION\n\n")
@@ -383,7 +473,11 @@ class DSSATModel(CropModel):
 
             f.write("*TREATMENTS                        -------------FACTOR LEVELS------------\n")
             f.write("@N R O C TNAME.................... CU FL SA IC MP MI MF MR MC MT ME MH SM\n")
-            f.write(f" 1 1 1 0 Default                    1  1  0  1  1  0  {mf_flag}  0  0  0  0  1  1\n\n")
+            for k, t in enumerate(trts, start=1):
+                mf = k if has_fert else 0
+                f.write(f"{k:2d} 1 1 0 {'Default':<25}{1:3d}{t['fl']:3d}{0:3d}{k:3d}{k:3d}"
+                        f"{0:3d}{mf:3d}{0:3d}{0:3d}{0:3d}{0:3d}{k:3d}{k:3d}\n")
+            f.write("\n")
 
             f.write("*CULTIVARS\n")
             f.write("@C CR INGENO CNAME\n")
@@ -391,15 +485,16 @@ class DSSATModel(CropModel):
 
             f.write("*FIELDS\n")
             f.write("@L ID_FIELD WSTA....  FLSA  FLOB  FLDT  FLDD  FLDS  FLST SLTX  SLDP  ID_SOIL    FLNAME\n")
-            f.write(f" 1 UFWA0001 {wsta_id:<8}   -99   -99   -99   -99   -99   -99   SL   -99  TRAN0001   -99\n")
+            for lvl, wsta in enumerate(stations, start=1):
+                f.write(f"{lvl:2d} UFWA{lvl:04d} {wsta:<8}   -99   -99   -99   -99   -99   -99   SL   -99  TRAN0001   -99\n")
             f.write("@L ...........XCRD ...........YCRD .....ELEV .............AREA .SLEN .FLWR .SLAS FLHST FHDUR\n")
-            f.write(f" 1 {lon:15.3f} {lat:15.3f}       -99               -99   -99   -99   -99 FH301     0\n\n")
+            for lvl in range(1, len(stations) + 1):
+                f.write(f"{lvl:2d} {lon:15.3f} {lat:15.3f}       -99               -99   -99   -99   -99 FH301     0\n")
+            f.write("\n")
 
             f.write("*INITIAL CONDITIONS\n")
-            f.write("@C   PCR ICDAT  ICRT  ICND  ICRN  ICRE  ICWD ICRES ICREN ICREP ICRIP ICRID ICNAME\n")
-            f.write(f" 1    {self.crop_code} {sdate}   150   -99  1.00  1.00   -99  1512  1.10  0.10     0   -99 -99\n")
-            f.write("@C  ICBL  SH2O  SNH4  SNO3\n")
             # Derive SH2O from actual soil layers: slll + 80% of plant-available water
+            mineral_n = None
             if self._soil_layers:
                 depths = [d for (d, _, _) in self._soil_layers]
                 detail = getattr(self, '_soil_layer_detail', None) or []
@@ -407,72 +502,144 @@ class DSSATModel(CropModel):
                 if total_n and not all(n > 0 for n in total_n):
                     total_n = None  # nitrogen layer absent or unusable
                 mineral_n = dssat_soil.initial_mineral_nitrogen(depths, total_n)
-
-                for (depth, slll, sdul), (nh4, no3) in zip(self._soil_layers, mineral_n):
-                    sh2o = slll + 0.8 * max(sdul - slll, 0.0)
-                    sh2o = max(sh2o, slll + 0.05)  # ensure above wilting point
-                    f.write(f" 1 {depth:5d} {sh2o:5.3f} {nh4:5.2f} {no3:5.2f}\n")
-            else:
-                f.write(" 1    20 0.250  0.60  3.00\n")
-                f.write(" 1    60 0.250  0.60  3.00\n")
+            for k, t in enumerate(trts, start=1):
+                f.write("@C   PCR ICDAT  ICRT  ICND  ICRN  ICRE  ICWD ICRES ICREN ICREP ICRIP ICRID ICNAME\n")
+                f.write(f"{k:2d}    {self.crop_code} {t['sdate']}   150   -99  1.00  1.00   -99  1512  1.10  0.10     0   -99 -99\n")
+                f.write("@C  ICBL  SH2O  SNH4  SNO3\n")
+                if self._soil_layers:
+                    for (depth, slll, sdul), (nh4, no3) in zip(self._soil_layers, mineral_n):
+                        sh2o = slll + 0.8 * max(sdul - slll, 0.0)
+                        sh2o = max(sh2o, slll + 0.05)  # ensure above wilting point
+                        f.write(f"{k:2d} {depth:5d} {sh2o:5.3f} {nh4:5.2f} {no3:5.2f}\n")
+                else:
+                    f.write(f"{k:2d}    20 0.250  0.60  3.00\n")
+                    f.write(f"{k:2d}    60 0.250  0.60  3.00\n")
             f.write("\n")
 
             f.write("*PLANTING DETAILS\n")
             f.write("@P PDATE EDATE  PPOP  PPOE  PLME  PLDS  PLRS  PLRD  PLDP  PLWT  PAGE  PENV  PLPH  SPRL                        PLNAME\n")
-            f.write(f" 1 {pdate_str}   -99   5.0   5.0     S     R    75     0     5   -99   -99   -99   -99     0                        {plname}\n\n")
+            for k, t in enumerate(trts, start=1):
+                f.write(f"{k:2d} {t['pdate_str']}   -99   5.0   5.0     S     R    75     0     5   -99   -99   -99   -99     0                        {t['plname']}\n")
+            f.write("\n")
 
             f.write("*FERTILIZERS (INORGANIC)\n")
             f.write("@F FDATE  FMCD  FACD  FDEP  FAMN  FAMP  FAMK  FAMC  FAMO  FOCD FERNAME\n")
-            if has_fert:
-                for fert in fert_apps:
-                    dap   = getattr(fert, 'days_after_planting', 0)
-                    fdate = (pdate + timedelta(days=dap)).strftime("%y%j")
-                    n_amt = getattr(fert, 'n_kg_ha', 0.0)
-                    p_amt = getattr(fert, 'p_kg_ha', 0.0)
-                    k_amt = getattr(fert, 'k_kg_ha', 0.0)
-                    fmcd  = getattr(fert, 'fmcd', 'FE001')
-                    facd  = getattr(fert, 'facd', 'AP001')
-                    fdep  = getattr(fert, 'depth_cm', 5)
-                    f.write(f" 1 {fdate} {fmcd:>5} {facd:>5} {fdep:5d} {n_amt:5.1f} {p_amt:5.1f} {k_amt:5.1f}   -99   -99   -99 Application\n")
-            else:
-                f.write(f" 1 {pdate_str} FE006   -99     4   -99   -99   -99   -99   -99   -99 Nofertilizer\n")
+            for k, t in enumerate(trts, start=1):
+                if has_fert:
+                    for fert in fert_apps:
+                        dap   = getattr(fert, 'days_after_planting', 0)
+                        fdate = (t["pdate"] + timedelta(days=dap)).strftime("%y%j")
+                        n_amt = getattr(fert, 'n_kg_ha', 0.0)
+                        p_amt = getattr(fert, 'p_kg_ha', 0.0)
+                        k_amt = getattr(fert, 'k_kg_ha', 0.0)
+                        fmcd  = getattr(fert, 'fmcd', 'FE001')
+                        facd  = getattr(fert, 'facd', 'AP001')
+                        fdep  = getattr(fert, 'depth_cm', 5)
+                        f.write(f"{k:2d} {fdate} {fmcd:>5} {facd:>5} {fdep:5d} {n_amt:5.1f} {p_amt:5.1f} {k_amt:5.1f}   -99   -99   -99 Application\n")
+                else:
+                    f.write(f"{k:2d} {t['pdate_str']} FE006   -99     4   -99   -99   -99   -99   -99   -99 Nofertilizer\n")
             f.write("\n")
 
             f.write("*HARVEST DETAILS\n")
             f.write("@H HDATE  HSTG  HCOM HSIZE   HPC  HBPC HNAME\n")
-            f.write(f" 1 {hdate} GS006     H     A   100     0 {self.crop.upper()[:5]}\n\n")
+            for k, t in enumerate(trts, start=1):
+                f.write(f"{k:2d} {t['hdate']} GS006     H     A   100     0 {self.crop.upper()[:5]}\n")
+            f.write("\n")
 
             f.write("*SIMULATION CONTROLS\n")
-            f.write("@N GENERAL     NYERS NREPS START SDATE RSEED SNAME.................... SMODEL\n")
-            # SNAME is a fixed 25-char field (cols 45-69), then ONE separator space,
-            # then SMODEL at col 71 — the column the header announces and the column
-            # DSSAT reads. Padding DEFAULT by hand previously left SMODEL at col 70,
-            # so DSSAT read the model code one character in: CRGRO -> "RGRO 048",
-            # MZCER -> "ZCER 048", and rejected every run with
-            # "Crop code incompatible with model specified" (rc=99).
-            f.write(f" 1 GE             {nyers:2d}     1     S {sdate}  2150 "
-                    f"{'DEFAULT':<25} {crop_module}\n")
-            f.write("@N OPTIONS     WATER NITRO SYMBI PHOSP POTAS DISES  CHEM  TILL   CO2\n")
-            f.write(" 1 OP              Y     Y     Y     N     N     N     N     Y     M\n")
-            f.write("@N METHODS     WTHER INCON LIGHT EVAPO INFIL PHOTO HYDRO NSWIT MESOM MESEV MESOL\n")
-            f.write(" 1 ME              M     M     E     R     S     C     R     1     G     S     2\n")
-            f.write("@N MANAGEMENT  PLANT IRRIG FERTI RESID HARVS\n")
             ferti_flag = "R" if has_fert else "N"
-            f.write(f" 1 MA              R     N     {ferti_flag}     N     R\n")
-            f.write("@N OUTPUTS     FNAME OVVEW SUMRY FROPT GROUT CAOUT WAOUT NIOUT MIOUT DIOUT VBOSE CHOUT OPOUT FMOPT\n")
-            f.write(" 1 OU              N     N     Y     1     N     N     N     N     N     N     0     N     N     A\n\n")
+            for k, t in enumerate(trts, start=1):
+                if k > 1:
+                    f.write("\n")
+                f.write("@N GENERAL     NYERS NREPS START SDATE RSEED SNAME.................... SMODEL\n")
+                # SNAME is a fixed 25-char field (cols 45-69), then ONE separator space,
+                # then SMODEL at col 71 — the column the header announces and the column
+                # DSSAT reads. Padding DEFAULT by hand previously left SMODEL at col 70,
+                # so DSSAT read the model code one character in: CRGRO -> "RGRO 048",
+                # MZCER -> "ZCER 048", and rejected every run with
+                # "Crop code incompatible with model specified" (rc=99).
+                f.write(f"{k:2d} GE             {nyers:2d}     1     S {t['sdate']}  2150 "
+                        f"{'DEFAULT':<25} {crop_module}\n")
+                f.write("@N OPTIONS     WATER NITRO SYMBI PHOSP POTAS DISES  CHEM  TILL   CO2\n")
+                f.write(f"{k:2d} OP              Y     Y     Y     N     N     N     N     Y     M\n")
+                f.write("@N METHODS     WTHER INCON LIGHT EVAPO INFIL PHOTO HYDRO NSWIT MESOM MESEV MESOL\n")
+                f.write(f"{k:2d} ME              M     M     E     R     S     C     R     1     G     S     2\n")
+                f.write("@N MANAGEMENT  PLANT IRRIG FERTI RESID HARVS\n")
+                f.write(f"{k:2d} MA              R     N     {ferti_flag}     N     R\n")
+                f.write("@N OUTPUTS     FNAME OVVEW SUMRY FROPT GROUT CAOUT WAOUT NIOUT MIOUT DIOUT VBOSE CHOUT OPOUT FMOPT\n")
+                f.write(f"{k:2d} OU              N     N     Y     1     N     N     N     N     N     N     0     N     N     A\n\n")
 
-            f.write("@  AUTOMATIC MANAGEMENT\n")
-            f.write("@N PLANTING    PFRST PLAST PH2OL PH2OU PH2OD PSTMX PSTMN\n")
-            f.write(f" 1 PL          {pfrst} {plast}    40   100    30    40    10\n")
-            f.write("@N IRRIGATION  IMDEP ITHRL ITHRU IROFF IMETH IRAMT IREFF\n")
-            f.write(" 1 IR              0     0     0 GS000 IR001     0     1\n")
-            f.write("@N NITROGEN    NMDEP NMTHR NAMNT NCODE NAOFF\n")
-            f.write(" 1 NI             30    50    25 FE001 GS000\n")
-            f.write("@N RESIDUES    RIPCN RTIME RIDEP\n")
-            f.write(" 1 RE            100     1    20\n")
-            f.write("@N HARVEST     HFRST HLAST HPCNP HPCNR\n")
-            f.write(" 1 HA             -99   -99   100     0\n")
+                f.write("@  AUTOMATIC MANAGEMENT\n")
+                f.write("@N PLANTING    PFRST PLAST PH2OL PH2OU PH2OD PSTMX PSTMN\n")
+                f.write(f"{k:2d} PL          {t['pfrst']} {t['plast']}    40   100    30    40    10\n")
+                f.write("@N IRRIGATION  IMDEP ITHRL ITHRU IROFF IMETH IRAMT IREFF\n")
+                f.write(f"{k:2d} IR              0     0     0 GS000 IR001     0     1\n")
+                f.write("@N NITROGEN    NMDEP NMTHR NAMNT NCODE NAOFF\n")
+                f.write(f"{k:2d} NI             30    50    25 FE001 GS000\n")
+                f.write("@N RESIDUES    RIPCN RTIME RIDEP\n")
+                f.write(f"{k:2d} RE            100     1    20\n")
+                f.write("@N HARVEST     HFRST HLAST HPCNP HPCNR\n")
+                f.write(f"{k:2d} HA             -99   -99   100     0\n")
+
+    def prepare_batch(self, weather_groups: list, soil: pd.DataFrame, pdates: list,
+                      lat: float, lon: float, elevation: float = -99.0) -> None:
+        """Write the inputs of one cell's batch: several sowings in one X-file.
+
+        Parameters
+        ----------
+        weather_groups : list of (weather_table, tav, amp)
+            Each table is one season slice (the weather an unbatched job would
+            have written); its yearly .WTH files get that TAV/AMP. Slices must
+            not share a year (the caller groups treatments so they do not).
+        soil : pandas.DataFrame
+            The cell's soil table.
+        pdates : list of date
+            One treatment per sowing date, in this order (TRNO 1..N).
+        """
+        if not self.working_dir:
+            raise RuntimeError("Working directory not setup. Call setup_working_directory() first.")
+        for w_tab, tav, amp in weather_groups:
+            df_wth = self.weather_frame(w_tab)
+            if not df_wth.empty:
+                self._write_wth(df_wth, lat, lon, elevation, tav=tav, amp=amp)
+        df_sol = soil.drop(columns=list(self._TABLE_ID_COLUMNS), errors="ignore").dropna()
+        if 'depth' in df_sol.columns:
+            bottom = df_sol['depth'].map(
+                lambda d: int(str(d).split('-')[-1]) if isinstance(d, str) else int(d))
+            df_sol = df_sol.assign(_bottom=bottom).sort_values('_bottom').drop(columns='_bottom')
+        if not df_sol.empty:
+            self._write_sol(df_sol, lat, lon)
+        # One season per treatment, as each unbatched job runs.
+        self._write_xfile(lat, lon, list(pdates), 1)
+        self._batch_size = len(pdates)
+
+    def collect_batch_outputs(self) -> dict[int, dict]:
+        """Summary.OUT rows by treatment number (TRNO); a missing TRNO failed."""
+        summary_file = self.working_dir / "Summary.OUT"
+        if not summary_file.exists():
+            return {}
+        with open(summary_file, 'r') as f:
+            lines = f.readlines()
+        header, rows = None, []
+        for i, line in enumerate(lines):
+            if "@RUNNO" in line or ("@" in line and "HWAM" in line):
+                header = line.replace('@', '').split()
+                rows = [ln for ln in lines[i + 1:]
+                        if ln.strip() and not ln.strip().startswith(('!', '@'))]
+                break
+        if not header:
+            return {}
+        out: dict[int, dict] = {}
+        for row in rows:
+            rec: dict = {}
+            for h, v in zip(header, row.split()):
+                try:
+                    rec[h] = float(v)
+                except ValueError:
+                    rec[h] = v
+            if "TRNO" in rec:
+                out[int(rec["TRNO"])] = rec
+        return out
 
     def _generate_batch_file(self) -> None:
         """Kept for reference; not used — direct C-mode execution avoids path-space issues."""
@@ -734,7 +901,11 @@ class DSSATModel(CropModel):
 
         # Use C mode (direct execution): dscsm048 C EXPS0001.MZX 1
         # This avoids the DSSBatch.v48 71-char padded-path bug in DSSAT 4.8.
-        cmd = [bin_path, "C", self.exp_filename, "1"]
+        # A batch (prepare_batch) runs every treatment of the X-file: A mode.
+        if getattr(self, "_batch_size", 0):
+            cmd = [bin_path, "A", self.exp_filename]
+        else:
+            cmd = [bin_path, "C", self.exp_filename, "1"]
 
         try:
             # Inherit the full parent environment so PATH / LD_LIBRARY_PATH / HOME

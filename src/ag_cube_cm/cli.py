@@ -2,7 +2,7 @@
 ag-cube-cm CLI
 ==============
 
-Two execution modes, selected by the ``mode`` key in the YAML config:
+Three execution modes, selected by the ``mode`` key in the YAML config:
 
   with_cubes    Weather + soil NetCDF datacubes already exist on disk.
                 Skips all data acquisition; runs DSSAT directly.
@@ -11,11 +11,15 @@ Two execution modes, selected by the ``mode`` key in the YAML config:
                 (SoilGrids) data via aggeodata, builds both datacubes,
                 then runs the crop model simulation.
 
+  on_demand     Reads climate and soil for the area's cells straight from
+                the Zarr stores (aggeodata.points), simulates, and writes
+                only the results — no cubes.
+
 Usage
 -----
     ag-cube-cm run       CONFIG.yaml [--dry-run]
     ag-cube-cm validate  CONFIG.yaml
-    ag-cube-cm template  with_cubes | full_pipeline
+    ag-cube-cm template  with_cubes | full_pipeline | on_demand
 
 Entry point
 -----------
@@ -102,6 +106,12 @@ class SimSpec(BaseModel):
     feature: Annotated[str | None, Field(default=None,
         description="Admin-unit name to restrict simulation (null = full bbox)")]
     adm_level: Annotated[int, Field(default=2, ge=0, le=5)]
+    tav_amp: Annotated[
+        Literal["season", "record"],
+        Field(default="season", description=(
+            "TAV/AMP in the DSSAT weather header: 'season' = from the season "
+            "written (previous behaviour); 'record' = from the full weather record")),
+    ]
 
     @field_validator("country_code", mode="before")
     @classmethod
@@ -148,6 +158,13 @@ class WithCubesConfig(BaseModel):
 # Discriminated union + loader
 # ---------------------------------------------------------------------------
 
+def _on_demand_config() -> type[BaseModel]:
+    """Return ``OnDemandConfig``, importing the aggeodata-backed module."""
+    from ag_cube_cm.on_demand import OnDemandConfig
+
+    return OnDemandConfig
+
+
 def _full_pipeline_config() -> type[BaseModel]:
     """Return ``FullPipelineConfig``, importing the aggeodata-backed module.
 
@@ -167,7 +184,7 @@ def load_run_config(path: str | Path) -> BaseModel:
 
     Returns
     -------
-    WithCubesConfig | FullPipelineConfig
+    WithCubesConfig | FullPipelineConfig | OnDemandConfig
 
     Raises
     ------
@@ -195,9 +212,11 @@ def load_run_config(path: str | Path) -> BaseModel:
         return WithCubesConfig.model_validate(raw)
     if mode == "full_pipeline":
         return _full_pipeline_config().model_validate(raw)
+    if mode == "on_demand":
+        return _on_demand_config().model_validate(raw)
 
     raise ValueError(
-        f"Unknown mode {mode!r}. Expected 'with_cubes' or 'full_pipeline'."
+        f"Unknown mode {mode!r}. Expected 'with_cubes', 'full_pipeline' or 'on_demand'."
     )
 
 
@@ -224,6 +243,7 @@ def _run_with_cubes(cfg: WithCubesConfig, dry_run: bool = False) -> dict:
             "working_path": sim.working_path,
             "dssat_path":   sim.dssat_path,
             "ncores":       sim.ncores,
+            "tav_amp_from": sim.tav_amp,
         },
         "SPATIAL_INFO": {
             "feature_name": "shapeName",
@@ -382,6 +402,57 @@ management:
 """
 
 
+_TEMPLATE_ON_DEMAND = """\
+mode: on_demand
+
+# Climate and soil are read for the area's cells straight from the Zarr
+# stores; only the yield NetCDF and CSV are written.
+output_dir: /ag_cube_example/hnd
+suffix:     hnd_comayagua
+
+dates:
+  start: "2020-01-01"
+  end:   "2022-12-31"
+
+area:
+  cell_rule: intersects   # every cell touching the boundary, weighted by the
+                          # fraction inside; 'centre' = centre inside only
+  bbox: null              # [xmin, ymin, xmax, ymax] when simulation.feature is null
+
+climate:                  # CF variable -> source
+  tasmax: chirts
+  tasmin: chirts
+  pr:     chirps
+  rsds:   agera5          # needs a CDS key in ~/.cdsapirc
+
+soil:
+  variables: [clay, sand, silt, bdod, cfvo, soc, phh2o, wv0010, wv0033, wv1500]
+  depths:    ["0-5", "5-15", "15-30", "30-60", "60-100"]
+  min_valid_pixels: 9     # of the 36 SoilGrids 1 km pixels in a cell; fewer -> no-data
+
+simulation:
+  country:      Honduras
+  country_code: HND
+  model:        dssat
+  working_path: /dssat_runs
+  ncores:       4
+  max_pixels:   null
+  feature:      Comayagua
+  adm_level:    2
+  tav_amp:      season    # or 'record': TAV/AMP from the full weather record
+
+crop:
+  name:      Maize
+  cultivar:  IB1072
+
+management:
+  planting_date:        "2020-05-15"
+  n_planting_windows:   3
+  planting_window_days: 14
+  fertilizer_schedule:  []
+"""
+
+
 # ---------------------------------------------------------------------------
 # Click CLI
 # ---------------------------------------------------------------------------
@@ -406,6 +477,7 @@ def run(config: str, dry_run: bool) -> None:
     \b
       with_cubes     Use pre-built weather + soil datacubes.
       full_pipeline  Download data, build cubes, then simulate.
+      on_demand      Read point tables from the Zarr stores, then simulate.
     """
     from pydantic import ValidationError
 
@@ -424,6 +496,14 @@ def run(config: str, dry_run: bool) -> None:
         click.echo(f"Soil    : {cfg.soil_path}")
         click.echo(f"Output  : {cfg.output_path}")
         result = _run_with_cubes(cfg, dry_run=dry_run)
+    elif cfg.mode == "on_demand":
+        from ag_cube_cm.on_demand import _run_on_demand
+
+        click.echo(f"Area    : {cfg.simulation.feature or cfg.area.bbox} "
+                   f"(cells: {cfg.area.cell_rule})")
+        click.echo(f"Period  : {cfg.dates.start} -> {cfg.dates.end}")
+        click.echo(f"Output  : {cfg.yield_path} (+ .csv)")
+        result = _run_on_demand(cfg, dry_run=dry_run)
     else:
         from ag_cube_cm.pipeline import _run_full_pipeline
 
@@ -441,6 +521,13 @@ def run(config: str, dry_run: bool) -> None:
         click.echo(f"  Pixels skipped : {result.get('pixels_skipped')}")
         click.echo(f"  Pixels failed  : {result.get('pixels_failed')}")
         click.echo(f"  Mean HWAM      : {result.get('mean_hwam_kg_ha')} kg/ha")
+        district = result.get("district")
+        if district:
+            for row in district["per_window_year"]:
+                click.echo(f"  District w{row['planting_window']} {row['year']}: "
+                           f"{row['mean_weighted']} kg/ha weighted, "
+                           f"{row['mean_unweighted']} unweighted, "
+                           f"coverage {row['coverage']}")
         click.echo(f"  Output         : {result.get('output_path')}")
     else:
         click.echo(f"\nSimulation failed: {result.get('message', result)}", err=True)
@@ -482,6 +569,12 @@ def validate(config: str) -> None:
         click.echo(f"  Weather : {cfg.weather_path}")
         click.echo(f"  Soil    : {cfg.soil_path}")
         click.echo(f"  Output  : {cfg.output_path}")
+    elif cfg.mode == "on_demand":
+        click.echo(f"  Area    : {cfg.simulation.feature or cfg.area.bbox} "
+                   f"(cells: {cfg.area.cell_rule})")
+        click.echo(f"  Period  : {cfg.dates.start} -> {cfg.dates.end}")
+        click.echo(f"  Climate : {cfg.climate}")
+        click.echo(f"  OutDir  : {cfg.output_dir}")
     else:
         click.echo(f"  BBox    : {cfg.spatial.bbox}")
         click.echo(f"  Period  : {cfg.dates.start} -> {cfg.dates.end}")
@@ -489,20 +582,23 @@ def validate(config: str) -> None:
             v: cfg.climate.variables[v].source for v in cfg.climate.variables
         }
         click.echo(f"  Climate : {clim_summary}")
-        click.echo(f"  OutDir  : {cfg.output_dir}/{cfg.suffix}")
+        click.echo(f"  OutDir  : {cfg.output_dir}")
 
 
 @main.command()
 @click.argument("template_mode",
-                type=click.Choice(["with_cubes", "full_pipeline"]), metavar="MODE")
+                type=click.Choice(["with_cubes", "full_pipeline", "on_demand"]),
+                metavar="MODE")
 def template(template_mode: str) -> None:
     """Print a starter YAML template to stdout.
 
-    MODE is either 'with_cubes' or 'full_pipeline'.
+    MODE is 'with_cubes', 'full_pipeline' or 'on_demand'.
     Redirect to a file:  ag-cube-cm template with_cubes > run.yaml
     """
     if template_mode == "with_cubes":
         click.echo(_TEMPLATE_WITH_CUBES)
+    elif template_mode == "on_demand":
+        click.echo(_TEMPLATE_ON_DEMAND)
     else:
         click.echo(_TEMPLATE_FULL_PIPELINE)
 

@@ -168,6 +168,10 @@ class GeneralInfoConfig(BaseModel):
     number_years : int | None
         Number of simulation years (NYERS) written to the DSSAT X-file.
         When ``None`` the value is auto-detected from the weather record span.
+    tav_amp_from : Literal["season", "record"]
+        Weather the DSSAT .WTH header's TAV / AMP are computed from.
+        ``"season"`` (default): the season slice written to the file, as
+        before. ``"record"``: the pixel's full weather record.
     """
 
     country: Annotated[str, Field(description="Full country name, used in DSSAT file headers")]
@@ -205,6 +209,17 @@ class GeneralInfoConfig(BaseModel):
             description=(
                 "Number of simulation years (NYERS) for DSSAT. "
                 "None → auto-detected from weather record span."
+            ),
+        ),
+    ]
+
+    tav_amp_from: Annotated[
+        Literal["season", "record"],
+        Field(
+            default="season",
+            description=(
+                "TAV/AMP for the .WTH header: 'season' = from the season slice "
+                "(previous behaviour); 'record' = from the full weather record."
             ),
         ),
     ]
@@ -288,10 +303,16 @@ class SpatialInfoConfig(BaseModel):
         ),
     ]
     soil_path: Annotated[
-        str, Field(description="Path to the SoilGrids multi-depth NetCDF datacube")
+        str | None,
+        Field(default=None, description=(
+            "Path to the SoilGrids multi-depth NetCDF datacube "
+            "(None for on_demand runs, which read no cubes)")),
     ]
     weather_path: Annotated[
-        str, Field(description="Path to the AgEra5/CHIRPS multi-temporal NetCDF datacube")
+        str | None,
+        Field(default=None, description=(
+            "Path to the AgEra5/CHIRPS multi-temporal NetCDF datacube "
+            "(None for on_demand runs, which read no cubes)")),
     ]
     scale_factor: Annotated[
         int,

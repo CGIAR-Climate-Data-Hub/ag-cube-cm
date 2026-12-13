@@ -44,7 +44,7 @@ from ag_cube_cm.spatial.reporter import SpatialReporter
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["SpatialCM", "SimulationResult"]
+__all__ = ["SpatialCM", "SimulationResult", "PointInputs"]
 
 #: Days after planting beyond which a season is assumed finished.  Used to
 #: decide which seasons the weather record can actually support.
@@ -54,6 +54,9 @@ _SEASON_SPAN_DAYS = 200
 #: maturing cultivar still has weather past its harvest date.
 _SEASON_SLICE_DAYS = 250
 _SEASON_SLICE_FIXED = True
+
+#: Treatments per batched DSSAT run: the X-file's level columns are 2 wide.
+_MAX_TREATMENTS = 99
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +98,8 @@ class SimulationResult:
     years: list[int] = field(default_factory=list)
     mean_yield: float | None = None
     errors: list[str] = field(default_factory=list)
+    #: on_demand only: weighted district numbers (see spatial.district).
+    district: dict[str, Any] | None = None
 
     def summary(self) -> dict[str, Any]:
         """Return a JSON-serialisable summary of the run."""
@@ -113,9 +118,46 @@ class SimulationResult:
         mean = round(self.mean_yield, 1) if self.mean_yield is not None else None
         payload["mean_hwam_kg_ha"] = mean
         payload[f"mean_{self.yield_variable.lower()}"] = mean
+        if self.district is not None:
+            payload["district"] = self.district
         if self.errors:
             payload["sample_errors"] = self.errors[:5]
         return payload
+
+
+@dataclass
+class PointInputs:
+    """Per-cell inputs for :meth:`SpatialCM.run_points` (on_demand mode).
+
+    Attributes
+    ----------
+    cells : pandas.DataFrame
+        ``cell_id, lat, lon, inside_fraction`` — one row per cell.
+    weather : pandas.DataFrame
+        ``cell_id, date, tasmax, tasmin, pr, rsds`` in DSSAT units
+        (degC, mm, MJ m-2 d-1).
+    soil : pandas.DataFrame
+        ``cell_id, depth, <SoilGrids variables>`` in ISRIC's mapped units
+        (the units the DSSAT soil writer rescales).
+    end_date : date | None
+        Last day every weather source covers; seasons must finish by then.
+    cell_rule : str
+        How the cells were selected (``"intersects"`` or ``"centre"``).
+    min_soil_pixels : int
+        A cell whose soil rests on fewer valid 1 km pixels than this (its
+        weakest layer and variable, the ``n_valid`` column) is no-data
+        (flag 2). 0 disables the check.
+    """
+
+    cells: pd.DataFrame
+    weather: pd.DataFrame
+    soil: pd.DataFrame
+    end_date: date | None = None
+    cell_rule: str = "intersects"
+    min_soil_pixels: int = 0
+    #: Run each cell's windows x seasons as treatments of one DSSAT run
+    #: (models that implement ``prepare_batch``); per-cell yields are the same.
+    batch: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +555,9 @@ class SpatialCM:
         try:
             w_slice = weather_ds.sel(y=y, x=x, method="nearest")
             s_slice = soil_ds.sel(y=y, x=x, method="nearest")
+            prep: dict[str, Any] = {}
+            if self._tav_amp_from_record():
+                prep["tav"], prep["amp"] = self._record_tav_amp(pixel_idx, w_slice)
 
             if time_dim is not None:
                 w_slice = _slice_season(w_slice, time_dim, yr, pdate_yr)
@@ -521,50 +566,469 @@ class SpatialCM:
                 record["error"] = "no-data pixel"
                 return record
 
-            # Each window/season runs with its own planting date.
-            mgmt = self.config.MANAGEMENT.model_copy(
-                update={"planting_date": pdate_yr}
-            )
-            update = {"MANAGEMENT": mgmt}
-            # One job is one season. Left unset, DSSAT derives NYERS from the
-            # weather span and averages extra seasons into this year's value.
-            if getattr(self.config.GENERAL_INFO, "number_years", None) is None:
-                update["GENERAL_INFO"] = self.config.GENERAL_INFO.model_copy(
-                    update={"number_years": 1}
-                )
-            cfg_job = self.config.model_copy(update=update)
-
-            model = model_factory(cfg_job)
-            model.setup_working_directory(f"px{pixel_idx}_w{w_idx:02d}_y{yr}")
-            stage = "prepare_inputs"
-            try:
-                _prepare_inputs(model, w_slice, s_slice)
-                stage = "run_simulation"
-                model.run_simulation()
-                stage = "collect_outputs"
-                outputs = model.collect_outputs() or {}
-
-                raw = outputs.get(self.yield_variable) if outputs else None
-                record["value"] = (
-                    float(raw) if raw not in (None, "", "-99") else np.nan
-                )
-                record["flag"] = 0 if outputs else 1
-                if not outputs:
-                    record["error"] = "model produced no output"
-            except Exception as exc:  # noqa: BLE001
-                # Naming the stage and the exception type matters: these failures
-                # are reported through `flag`, never raised, so this string is the
-                # only evidence left of what went wrong.
-                record["flag"] = 1
-                record["error"] = f"{stage}: {type(exc).__name__}: {exc}"
-            finally:
-                model.cleanup_working_directory()
+            self._simulate(record, pdate_yr, w_slice, s_slice, prep)
 
         except Exception as exc:  # noqa: BLE001
             record["flag"] = 1
             record["error"] = f"slice: {type(exc).__name__}: {exc}"
 
         return record
+
+    def _simulate(
+        self,
+        record: dict,
+        pdate_yr: date,
+        w_input: xr.Dataset | pd.DataFrame,
+        s_input: xr.Dataset | pd.DataFrame,
+        prep: dict[str, Any],
+    ) -> None:
+        """Run the model for one job and fill ``value`` / ``flag`` / ``error``.
+
+        Shared by the cube path (xarray slices) and the on_demand path
+        (per-cell tables); the model sees the same files either way.
+        """
+        pixel_idx, w_idx, yr = record["pixel_idx"], record["window_idx"], record["year"]
+        # Each window/season runs with its own planting date.
+        mgmt = self.config.MANAGEMENT.model_copy(
+            update={"planting_date": pdate_yr}
+        )
+        update = {"MANAGEMENT": mgmt}
+        # One job is one season. Left unset, DSSAT derives NYERS from the
+        # weather span and averages extra seasons into this year's value.
+        if getattr(self.config.GENERAL_INFO, "number_years", None) is None:
+            update["GENERAL_INFO"] = self.config.GENERAL_INFO.model_copy(
+                update={"number_years": 1}
+            )
+        cfg_job = self.config.model_copy(update=update)
+
+        model = model_factory(cfg_job)
+        model.setup_working_directory(f"px{pixel_idx}_w{w_idx:02d}_y{yr}")
+        stage = "prepare_inputs"
+        try:
+            _prepare_inputs(model, w_input, s_input, **prep)
+            stage = "run_simulation"
+            model.run_simulation()
+            stage = "collect_outputs"
+            outputs = model.collect_outputs() or {}
+
+            raw = outputs.get(self.yield_variable) if outputs else None
+            record["value"] = (
+                float(raw) if raw not in (None, "", "-99") else np.nan
+            )
+            record["flag"] = 0 if outputs else 1
+            if not outputs:
+                record["error"] = "model produced no output"
+        except Exception as exc:  # noqa: BLE001
+            # Naming the stage and the exception type matters: these failures
+            # are reported through `flag`, never raised, so this string is the
+            # only evidence left of what went wrong.
+            record["flag"] = 1
+            record["error"] = f"{stage}: {type(exc).__name__}: {exc}"
+        finally:
+            model.cleanup_working_directory()
+
+    def _tav_amp_from_record(self) -> bool:
+        return getattr(self.config.GENERAL_INFO, "tav_amp_from", "season") == "record"
+
+    def _record_tav_amp(self, key: object, weather: xr.Dataset | pd.DataFrame) -> tuple:
+        """TAV / AMP of one pixel's full record, computed once per pixel."""
+        cache = self.__dict__.setdefault("_tav_amp_cache", {})
+        if key not in cache:
+            fn = getattr(self._template_model, "record_tav_amp", None)
+            cache[key] = fn(weather) if fn is not None else (None, None)
+        return cache[key]
+
+    # ------------------------------------------------------------------
+    # on_demand: per-cell tables instead of cubes
+    # ------------------------------------------------------------------
+
+    def run_points(
+        self,
+        inputs: PointInputs,
+        max_pixels: int | None = None,
+        save: bool = True,
+    ) -> SimulationResult:
+        """Simulate every cell x planting window x season from per-cell tables.
+
+        The rules are those of :meth:`run`: seasons must finish inside the
+        weather record (here bounded by ``inputs.end_date``, the earliest end
+        across sources), each job's weather is the calendar years of its
+        season, a cell with no complete weather or soil row is flag 2, a model
+        failure flag 1.
+
+        Writes the yield NetCDF (same layout as :meth:`run`, plus
+        ``inside_fraction`` and the district variables) and a per-cell CSV next
+        to it.
+        """
+        import rioxarray  # noqa: F401 — registers the .rio accessor the reporter uses
+
+        cells = inputs.cells.reset_index(drop=True)
+        if max_pixels is not None and int(max_pixels) < len(cells):
+            take = np.unique(np.linspace(0, len(cells) - 1, int(max_pixels)).round().astype(int))
+            cells = cells.iloc[take].reset_index(drop=True)
+
+        weather = inputs.weather.copy()
+        weather["date"] = pd.to_datetime(weather["date"])
+        last = weather["date"].max()
+        if inputs.end_date is not None:
+            last = min(last, pd.Timestamp(inputs.end_date))
+        weather = weather[weather["date"] <= last]
+        w_by_cell = {cid: g.drop(columns="cell_id").reset_index(drop=True)
+                     for cid, g in weather.groupby("cell_id", sort=False)}
+        s_by_cell = {cid: g.drop(columns="cell_id").reset_index(drop=True)
+                     for cid, g in inputs.soil.groupby("cell_id", sort=False)}
+        # Valid 1 km soil pixels behind each cell: its weakest layer/variable.
+        n_valid = (inputs.soil.groupby("cell_id")["n_valid"].min()
+                   if "n_valid" in inputs.soil.columns else pd.Series(dtype=float))
+        thin_soil = ({int(c): int(n) for c, n in n_valid.items()
+                      if n < inputs.min_soil_pixels}
+                     if inputs.min_soil_pixels > 0 else {})
+        if thin_soil:
+            logger.info("%d cell(s) have fewer than %d valid soil pixels -> flag 2",
+                        len(thin_soil), inputs.min_soil_pixels)
+
+        planting_dates = self._planting_dates()
+        sim_years = self._simulation_years_to(weather["date"].min(), last)
+
+        jobs: list[tuple] = []
+        for idx, row in enumerate(cells.itertuples(index=False)):
+            for w_idx, base_pd in enumerate(planting_dates):
+                for yr in sim_years:
+                    jobs.append((idx, w_idx, yr, _shift_year(base_pd, yr),
+                                 float(row.lat), float(row.lon), int(row.cell_id)))
+        if not jobs:
+            raise ValueError("No cells to simulate — the cell table is empty.")
+        logger.info(
+            "Simulating %d job(s): %d cell(s) x %d window(s) x %d season(s)",
+            len(jobs), len(cells), len(planting_dates), len(sim_years),
+        )
+
+        from tqdm import tqdm
+
+        def _thin(args: tuple) -> dict:
+            return {"pixel_idx": args[0], "window_idx": args[1], "year": args[2],
+                    "cell_id": args[-1], "y": args[4], "x": args[5],
+                    "value": np.nan, "flag": 2,
+                    "error": f"soil: {thin_soil[args[-1]]} valid 1 km pixels "
+                             f"< {inputs.min_soil_pixels}"}
+
+        def _worker(args: tuple) -> dict:
+            if args[-1] in thin_soil:
+                return _thin(args)
+            return self._run_point_job(args, w_by_cell, s_by_cell)
+
+        def _cell_worker(cell_jobs: list[tuple]) -> list[dict]:
+            if cell_jobs[0][-1] in thin_soil:
+                return [_thin(a) for a in cell_jobs]
+            return self._run_cell_batch(cell_jobs, w_by_cell, s_by_cell)
+
+        batch = bool(inputs.batch) and hasattr(self._template_model, "prepare_batch")
+        records: list[dict] = []
+        with tqdm(total=len(jobs), desc="Simulating", unit="job") as pbar:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.ncores) as pool:
+                if batch:
+                    by_cell: dict[int, list[tuple]] = {}
+                    for job in jobs:
+                        by_cell.setdefault(job[-1], []).append(job)
+                    for recs in pool.map(_cell_worker, by_cell.values()):
+                        records.extend(recs)
+                        pbar.update(len(recs))
+                else:
+                    for record in pool.map(_worker, jobs):
+                        records.append(record)
+                        pbar.update(1)
+        return self._assemble_points(records, cells, planting_dates, sim_years,
+                                     inputs.cell_rule, save, n_valid,
+                                     inputs.min_soil_pixels)
+
+    def _simulation_years_to(self, first: pd.Timestamp, last: pd.Timestamp) -> list[int]:
+        """Seasons whose span fits before *last* (the earliest source end).
+
+        Same rule as :meth:`_simulation_years`, stated on the end date instead
+        of the end year: with a record ending on 31 December the two agree.
+        """
+        base_pdate = self.config.MANAGEMENT.planting_date
+        all_years = list(range(int(first.year), int(last.year) + 1))
+        sim_years = [
+            yr for yr in all_years
+            if pd.Timestamp(_shift_year(base_pdate, yr) + timedelta(days=_SEASON_SPAN_DAYS))
+            <= last
+        ]
+        if not sim_years:
+            logger.warning(
+                "No season fits entirely inside the weather record "
+                "(%s..%s); simulating all years anyway.", first.date(), last.date(),
+            )
+            return all_years
+        return sim_years
+
+    def _run_point_job(self, args: tuple, w_by_cell: dict, s_by_cell: dict) -> dict:
+        """One cell x window x season from the tables; never raises."""
+        pixel_idx, w_idx, yr, pdate_yr, y, x, cell_id = args
+        record: dict = {
+            "pixel_idx": pixel_idx, "window_idx": w_idx, "year": yr, "cell_id": cell_id,
+            "y": y, "x": x, "value": np.nan, "flag": 2, "error": "",
+        }
+        try:
+            w_full = w_by_cell.get(cell_id)
+            s_tab = s_by_cell.get(cell_id)
+            if w_full is None or s_tab is None:
+                record["error"] = "no-data pixel"
+                return record
+            prep: dict[str, Any] = {"lat": y, "lon": x}
+            if self._tav_amp_from_record():
+                prep["tav"], prep["amp"] = self._record_tav_amp(cell_id, w_full)
+            w_tab = _season_rows(w_full, yr, pdate_yr)
+
+            w_vars = [c for c in w_tab.columns if c != "date"]
+            s_vars = [c for c in s_tab.columns if c not in ("depth", "n_valid")]
+            if w_tab[w_vars].dropna().empty or s_tab[s_vars].dropna().empty:
+                record["error"] = "no-data pixel"
+                return record
+
+            self._simulate(record, pdate_yr, w_tab, s_tab, prep)
+        except Exception as exc:  # noqa: BLE001
+            record["flag"] = 1
+            record["error"] = f"slice: {type(exc).__name__}: {exc}"
+        return record
+
+    def _run_cell_batch(self, cell_jobs: list[tuple], w_by_cell: dict,
+                        s_by_cell: dict) -> list[dict]:
+        """All windows x seasons of one cell as treatments of one DSSAT run.
+
+        Each treatment gets exactly the inputs its unbatched job would: its
+        season's weather slice (with that slice's TAV/AMP, or the record's),
+        the cell's soil, its own sowing and start date. Treatments are grouped
+        so that no yearly weather file is wanted with two different contents;
+        normally one group per cell. A treatment missing from the batch's
+        Summary.OUT is run again on its own, so a failure cannot spread to the
+        cell's other seasons. Never raises.
+        """
+        pixel_idx, _, _, _, y, x, cell_id = cell_jobs[0]
+        records: list[dict] = []
+        treats: list[dict] = []
+        record_mode = self._tav_amp_from_record()
+        try:
+            w_full = w_by_cell.get(cell_id)
+            s_tab = s_by_cell.get(cell_id)
+            for args in cell_jobs:
+                _, w_idx, yr, pdate_yr, _, _, _ = args
+                rec = {"pixel_idx": pixel_idx, "window_idx": w_idx, "year": yr,
+                       "cell_id": cell_id, "y": y, "x": x, "value": np.nan, "flag": 2,
+                       "error": ""}
+                records.append(rec)
+                if w_full is None or s_tab is None:
+                    rec["error"] = "no-data pixel"
+                    continue
+                w_tab = _season_rows(w_full, yr, pdate_yr)
+                w_vars = [c for c in w_tab.columns if c != "date"]
+                s_vars = [c for c in s_tab.columns if c not in ("depth", "n_valid")]
+                if w_tab[w_vars].dropna().empty or s_tab[s_vars].dropna().empty:
+                    rec["error"] = "no-data pixel"
+                    continue
+                if record_mode:
+                    tav, amp = self._record_tav_amp(cell_id, w_full)
+                else:
+                    tav, amp = self._template_model.season_tav_amp(w_tab)
+                years = tuple(sorted(int(v) for v in w_tab["date"].dt.year.unique()))
+                treats.append({"rec": rec, "pdate": pdate_yr, "w": w_tab, "tav": tav,
+                               "amp": amp, "years": years, "key": (years, tav, amp)})
+        except Exception as exc:  # noqa: BLE001
+            for rec in records:
+                rec["flag"], rec["error"] = 1, f"slice: {type(exc).__name__}: {exc}"
+            return records
+
+        # Group: a year's weather file must have one content in a run.
+        runs: list[dict] = []
+        for t in treats:
+            for run in runs:
+                if (len(run["t"]) < _MAX_TREATMENTS
+                        and all(run["years"].get(yy, t["key"]) == t["key"] for yy in t["years"])):
+                    break
+            else:
+                run = {"t": [], "years": {}}
+                runs.append(run)
+            run["t"].append(t)
+            run["years"].update({yy: t["key"] for yy in t["years"]})
+
+        retry: list[dict] = []
+        cfg_job = self.config
+        if getattr(self.config.GENERAL_INFO, "number_years", None) is None:
+            cfg_job = self.config.model_copy(update={
+                "GENERAL_INFO": self.config.GENERAL_INFO.model_copy(update={"number_years": 1})})
+        for r, run in enumerate(runs):
+            model = model_factory(cfg_job)
+            model.setup_working_directory(f"px{pixel_idx}_batch{r:02d}")
+            try:
+                groups = {t["key"]: (t["w"], t["tav"], t["amp"]) for t in run["t"]}
+                model.prepare_batch(list(groups.values()), s_tab,
+                                    [t["pdate"] for t in run["t"]], lat=y, lon=x,
+                                    elevation=0.0)
+                model.run_simulation()
+                outs = model.collect_batch_outputs()
+                for k, t in enumerate(run["t"], start=1):
+                    row = outs.get(k)
+                    if not row:
+                        retry.append(t)
+                        continue
+                    raw = row.get(self.yield_variable)
+                    t["rec"]["value"] = float(raw) if raw not in (None, "", "-99") else np.nan
+                    t["rec"]["flag"] = 0
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[cell %s] batch %d failed (%s: %s); running its %d "
+                               "treatment(s) one by one", cell_id, r, type(exc).__name__,
+                               exc, len(run["t"]))
+                retry.extend(t for t in run["t"] if t["rec"]["flag"] != 0)
+            finally:
+                model.cleanup_working_directory()
+
+        for t in retry:
+            prep: dict[str, Any] = {"lat": y, "lon": x}
+            if record_mode:
+                prep["tav"], prep["amp"] = t["tav"], t["amp"]
+            try:
+                self._simulate(t["rec"], t["pdate"], t["w"], s_tab, prep)
+            except Exception as exc:  # noqa: BLE001
+                t["rec"]["flag"], t["rec"]["error"] = 1, f"{type(exc).__name__}: {exc}"
+        return records
+
+    def _assemble_points(
+        self,
+        records: list[dict],
+        cells: pd.DataFrame,
+        planting_dates: list[date],
+        sim_years: list[int],
+        cell_rule: str,
+        save: bool,
+        n_valid: pd.Series | None = None,
+        min_soil_pixels: int = 0,
+    ) -> SimulationResult:
+        """Grid the records, add the weights and district numbers, write."""
+        from ag_cube_cm.spatial.district import WEIGHTING, district_summary, rank_treatments
+
+        df = pd.DataFrame(records)
+        weights = cells.set_index("cell_id")["inside_fraction"].astype(float)
+        ok_df = df[df["flag"] == 0]
+        mean_yield = float(ok_df["value"].dropna().mean()) if not ok_df.empty else None
+        if mean_yield is not None and np.isnan(mean_yield):
+            mean_yield = None
+
+        cube = self.reporter.build_yield_cube(
+            df, planting_dates=planting_dates, years=sim_years,
+            value_name=self.yield_variable, value_units=self.yield_units,
+            value_long_name=self.yield_long_name,
+        )
+
+        frac = np.full((cube.sizes["y"], cube.sizes["x"]), np.nan, dtype=np.float32)
+        yi = {v: i for i, v in enumerate(cube["y"].values)}
+        xi = {v: i for i, v in enumerate(cube["x"].values)}
+        cid = np.full(frac.shape, -1, dtype=np.int64)
+        for row in cells.itertuples(index=False):
+            i, j = yi.get(float(row.lat)), xi.get(float(row.lon))
+            if i is not None and j is not None:
+                frac[i, j] = row.inside_fraction
+                cid[i, j] = row.cell_id
+        cube["inside_fraction"] = (("y", "x"), frac, {
+            "long_name": "fraction of the cell's area inside the boundary",
+            "units": "1"})
+        if n_valid is not None and len(n_valid):
+            nv = np.full(frac.shape, -1, dtype=np.int16)
+            for row in cells.itertuples(index=False):
+                i, j = yi.get(float(row.lat)), xi.get(float(row.lon))
+                if i is not None and j is not None and row.cell_id in n_valid.index:
+                    nv[i, j] = int(n_valid[row.cell_id])
+            cube["soil_n_valid"] = (("y", "x"), nv, {
+                "long_name": "valid 1 km soil pixels behind the cell (weakest layer "
+                             "and variable; 36 = all)", "comment": "-1 = no cell"})
+        cube["cell_id"] = (("y", "x"), cid, {
+            "long_name": "cell id on the 0.05 deg reference grid (iy * n_lon + ix)",
+            "comment": "-1 = no cell"})
+
+        summ = district_summary(df, weights)
+        ranks = rank_treatments(summ, "window_idx", "mean_weighted")
+        shape = (len(planting_dates), len(sim_years))
+        grids = {k: np.full(shape, np.nan) for k in
+                 ("mean_weighted", "mean_unweighted", "coverage")}
+        yri = {yr: i for i, yr in enumerate(sim_years)}
+        for row in summ.itertuples(index=False):
+            for k in grids:
+                grids[k][int(row.window_idx), yri[int(row.year)]] = getattr(row, k)
+        units = self.yield_units
+        cube["district_mean_weighted"] = (("planting_window", "year"),
+                                          grids["mean_weighted"],
+                                          {"long_name": f"district mean {self.yield_variable}, "
+                                                        "weighted by inside_fraction",
+                                           "units": units})
+        cube["district_mean_unweighted"] = (("planting_window", "year"),
+                                            grids["mean_unweighted"],
+                                            {"long_name": f"district mean {self.yield_variable}, "
+                                                          "unweighted", "units": units})
+        cube["district_coverage"] = (("planting_window", "year"), grids["coverage"], {
+            "long_name": "share of the district's weight in cells with flag 0", "units": "1"})
+        rank = np.full(len(planting_dates), -1, dtype=np.int32)
+        for row in ranks.itertuples(index=False):
+            rank[int(row.window_idx)] = int(row.rank)
+        cube["window_rank_weighted"] = (("planting_window",), rank, {
+            "long_name": "sowing-window rank by weighted district mean over years "
+                         "(1 = highest)"})
+        cube.attrs.update({
+            "ag_cube_cm_mode": "on_demand",
+            "cell_rule": cell_rule,
+            "weighting": WEIGHTING,
+            "soil_min_valid_pixels": int(min_soil_pixels),
+        })
+
+        out_path = self.config.SPATIAL_INFO.output_path if save else None
+        if out_path:
+            self.reporter.export_to_raster(cube, out_path, format="netcdf")
+            csv = df.merge(weights.rename("inside_fraction"), left_on="cell_id",
+                           right_index=True, how="left")
+            nv_col = (n_valid if n_valid is not None and len(n_valid)
+                      else pd.Series(dtype=float))
+            csv["soil_n_valid"] = csv["cell_id"].map(nv_col).astype("Int64")
+            csv["planting_date"] = [str(_shift_year(planting_dates[w], yr))
+                                    for w, yr in zip(csv["window_idx"], csv["year"], strict=True)]
+            csv = csv.rename(columns={"window_idx": "planting_window", "value":
+                                      self.yield_variable})
+            csv = csv[["cell_id", "y", "x", "inside_fraction", "soil_n_valid",
+                       "planting_window",
+                       "planting_date", "year", self.yield_variable, "flag", "error"]]
+            csv.sort_values(["planting_window", "year", "cell_id"]).to_csv(
+                str(Path(out_path).with_suffix(".csv")), index=False)
+
+        district = {
+            "cell_rule": cell_rule,
+            "soil_min_valid_pixels": int(min_soil_pixels),
+            "n_cells_thin_soil": int((n_valid < min_soil_pixels).sum())
+            if (n_valid is not None and min_soil_pixels > 0) else 0,
+            "weighting": WEIGHTING,
+            "n_cells": int(len(cells)),
+            "per_window_year": [
+                {"planting_window": int(r.window_idx), "year": int(r.year),
+                 "mean_weighted": _round_or_none(r.mean_weighted, 1),
+                 "mean_unweighted": _round_or_none(r.mean_unweighted, 1),
+                 "coverage": _round_or_none(r.coverage, 4),
+                 "n_ok": int(r.n_ok)}
+                for r in summ.itertuples(index=False)],
+            "window_rank": {int(r.window_idx): int(r.rank) for r in ranks.itertuples(index=False)
+                            if pd.notna(r.rank)},
+        }
+        errors = [e for e in df.loc[df["flag"] == 1, "error"].tolist() if e]
+        result = SimulationResult(
+            cube=cube, output_path=out_path, yield_variable=self.yield_variable,
+            yield_units=self.yield_units,
+            pixels_ok=int((df["flag"] == 0).sum()),
+            pixels_failed=int((df["flag"] == 1).sum()),
+            pixels_skipped=int((df["flag"] == 2).sum()),
+            n_planting_windows=len(planting_dates), years=list(sim_years),
+            mean_yield=mean_yield, errors=errors, district=district,
+        )
+        logger.info(
+            "Done: %d ok, %d failed, %d no-data; mean %s = %s (unweighted)",
+            result.pixels_ok, result.pixels_failed, result.pixels_skipped,
+            self.yield_variable, f"{mean_yield:.1f}" if mean_yield is not None else "n/a",
+        )
+        return result
 
     # ------------------------------------------------------------------
     # Assembly
@@ -637,6 +1101,16 @@ def _normalise_dims(ds: xr.Dataset) -> xr.Dataset:
     return ds.rename(rename) if rename else ds
 
 
+def _season_rows(w_full: pd.DataFrame, year: int, pdate: date) -> pd.DataFrame:
+    """A cell's weather table cut to one season: the table form of _slice_season."""
+    harvest_yr = (pdate + timedelta(days=_SEASON_SLICE_DAYS)).year
+    return w_full[w_full["date"].dt.year.isin(range(year, harvest_yr + 1))]
+
+
+def _round_or_none(v: float, nd: int) -> float | None:
+    return None if v is None or np.isnan(v) else round(float(v), nd)
+
+
 def _shift_year(d: date, year: int) -> date:
     """Return *d* moved to *year*, clamping 29 Feb onto a non-leap year."""
     try:
@@ -677,18 +1151,23 @@ def _has_data(ds: xr.Dataset) -> bool:
         )
 
 
-def _prepare_inputs(model: Any, w_slice: xr.Dataset, s_slice: xr.Dataset) -> None:
-    """Call ``prepare_inputs``, passing elevation only when it is accepted.
+def _prepare_inputs(
+    model: Any, w_slice: xr.Dataset | pd.DataFrame, s_slice: xr.Dataset | pd.DataFrame,
+    **extra: float | None,
+) -> None:
+    """Call ``prepare_inputs``, passing only the keywords the model accepts.
 
     The ABC declares ``prepare_inputs(weather, soil)``; DSSAT extends it with
-    an ``elevation`` keyword for the .WTH header.  Probing the signature keeps
-    the orchestrator usable with models that implement only the base contract.
+    ``elevation`` (the .WTH header), ``lat`` / ``lon`` (on_demand tables carry
+    no coordinates) and ``tav`` / ``amp`` (``tav_amp_from: record``). Probing
+    the signature keeps the orchestrator usable with models that implement
+    only the base contract.
     """
     try:
         params = inspect.signature(model.prepare_inputs).parameters
     except (TypeError, ValueError):  # pragma: no cover - builtins/C functions
         params = {}
+    kwargs = {k: v for k, v in extra.items() if k in params and v is not None}
     if "elevation" in params:
-        model.prepare_inputs(w_slice, s_slice, elevation=0.0)
-    else:
-        model.prepare_inputs(w_slice, s_slice)
+        kwargs["elevation"] = 0.0
+    model.prepare_inputs(w_slice, s_slice, **kwargs)
