@@ -58,6 +58,10 @@ _SEASON_SLICE_FIXED = True
 #: Treatments per batched DSSAT run: the X-file's level columns are 2 wide.
 _MAX_TREATMENTS = 99
 
+#: DSSAT starts each simulation this many days before sowing (X-file SDATE),
+#: so a season's weather must start that early too.
+_SPINUP_DAYS = 30
+
 
 # ---------------------------------------------------------------------------
 # Result container
@@ -501,7 +505,8 @@ class SpatialCM:
         for idx, (py, px) in enumerate(pixels):
             for w_idx, base_pd in enumerate(planting_dates):
                 for yr in sim_years:
-                    jobs.append((idx, w_idx, yr, _shift_year(base_pd, yr), py, px))
+                    jobs.append((idx, w_idx, yr,
+                                 _window_date(base_pd, planting_dates[0], yr), py, px))
         return jobs
 
     # ------------------------------------------------------------------
@@ -581,17 +586,20 @@ class SpatialCM:
         w_input: xr.Dataset | pd.DataFrame,
         s_input: xr.Dataset | pd.DataFrame,
         prep: dict[str, Any],
+        fertilizer: list | None = None,
     ) -> None:
         """Run the model for one job and fill ``value`` / ``flag`` / ``error``.
 
         Shared by the cube path (xarray slices) and the on_demand path
         (per-cell tables); the model sees the same files either way.
+        *fertilizer* replaces the configured schedule (one N rate's schedule).
         """
         pixel_idx, w_idx, yr = record["pixel_idx"], record["window_idx"], record["year"]
         # Each window/season runs with its own planting date.
-        mgmt = self.config.MANAGEMENT.model_copy(
-            update={"planting_date": pdate_yr}
-        )
+        upd: dict[str, Any] = {"planting_date": pdate_yr}
+        if fertilizer is not None:
+            upd["fertilizer_schedule"] = fertilizer
+        mgmt = self.config.MANAGEMENT.model_copy(update=upd)
         update = {"MANAGEMENT": mgmt}
         # One job is one season. Left unset, DSSAT derives NYERS from the
         # weather span and averages extra seasons into this year's value.
@@ -602,7 +610,8 @@ class SpatialCM:
         cfg_job = self.config.model_copy(update=update)
 
         model = model_factory(cfg_job)
-        model.setup_working_directory(f"px{pixel_idx}_w{w_idx:02d}_y{yr}")
+        r_tag = f"_n{record['rate_idx']}" if record.get("rate_idx") else ""
+        model.setup_working_directory(f"px{pixel_idx}_w{w_idx:02d}{r_tag}_y{yr}")
         stage = "prepare_inputs"
         try:
             _prepare_inputs(model, w_input, s_input, **prep)
@@ -689,25 +698,29 @@ class SpatialCM:
 
         planting_dates = self._planting_dates()
         sim_years = self._simulation_years_to(weather["date"].min(), last)
+        rates = self._n_rates()
 
         jobs: list[tuple] = []
         for idx, row in enumerate(cells.itertuples(index=False)):
             for w_idx, base_pd in enumerate(planting_dates):
-                for yr in sim_years:
-                    jobs.append((idx, w_idx, yr, _shift_year(base_pd, yr),
-                                 float(row.lat), float(row.lon), int(row.cell_id)))
+                for r_idx in range(len(rates)):
+                    for yr in sim_years:
+                        jobs.append((idx, w_idx, yr,
+                                     _window_date(base_pd, planting_dates[0], yr),
+                                     float(row.lat), float(row.lon), r_idx,
+                                     int(row.cell_id)))
         if not jobs:
             raise ValueError("No cells to simulate — the cell table is empty.")
         logger.info(
-            "Simulating %d job(s): %d cell(s) x %d window(s) x %d season(s)",
-            len(jobs), len(cells), len(planting_dates), len(sim_years),
+            "Simulating %d job(s): %d cell(s) x %d window(s) x %d N rate(s) x %d season(s)",
+            len(jobs), len(cells), len(planting_dates), len(rates), len(sim_years),
         )
 
         from tqdm import tqdm
 
         def _thin(args: tuple) -> dict:
-            return {"pixel_idx": args[0], "window_idx": args[1], "year": args[2],
-                    "cell_id": args[-1], "y": args[4], "x": args[5],
+            return {"pixel_idx": args[0], "window_idx": args[1], "rate_idx": args[6],
+                    "year": args[2], "cell_id": args[-1], "y": args[4], "x": args[5],
                     "value": np.nan, "flag": 2,
                     "error": f"soil: {thin_soil[args[-1]]} valid 1 km pixels "
                              f"< {inputs.min_soil_pixels}"}
@@ -737,37 +750,63 @@ class SpatialCM:
                     for record in pool.map(_worker, jobs):
                         records.append(record)
                         pbar.update(1)
+
+        for r in records:
+            r["planting_date"] = _window_date(planting_dates[r["window_idx"]],
+                                              planting_dates[0], r["year"])
+        # The raw records go to disk before anything else can fail: ranking and
+        # gridding can then be rerun from them (assemble_from_records).
+        out_path = self.config.SPATIAL_INFO.output_path if save else None
+        if out_path:
+            write_records(records, cells, planting_dates, sim_years, rates,
+                          inputs.cell_rule, n_valid, inputs.min_soil_pixels, out_path)
+        from ag_cube_cm.spatial.district import zero_yield_diagnosis
+
+        diagnosis = zero_yield_diagnosis(pd.DataFrame(records), cells, w_by_cell,
+                                         self._season_days())
         return self._assemble_points(records, cells, planting_dates, sim_years,
                                      inputs.cell_rule, save, n_valid,
-                                     inputs.min_soil_pixels)
+                                     inputs.min_soil_pixels, rates=rates,
+                                     diagnosis=diagnosis)
 
     def _simulation_years_to(self, first: pd.Timestamp, last: pd.Timestamp) -> list[int]:
-        """Seasons whose span fits before *last* (the earliest source end).
+        """Seasons every sowing window fits in, inside *first* .. *last*.
 
-        Same rule as :meth:`_simulation_years`, stated on the end date instead
-        of the end year: with a record ending on 31 December the two agree.
+        A season (named by the year of its first sowing) is kept when the
+        first window's spin-up (30 days before sowing) starts on or after
+        *first* and the last window's season (sowing + 200 days) ends by
+        *last*, the earliest source end. Fitting on the last window gives
+        every window the same seasons, so windows are ranked on the same
+        seasons. With one window and a record ending on 31 December this is
+        the rule of :meth:`_simulation_years`.
         """
-        base_pdate = self.config.MANAGEMENT.planting_date
-        all_years = list(range(int(first.year), int(last.year) + 1))
-        sim_years = [
-            yr for yr in all_years
-            if pd.Timestamp(_shift_year(base_pdate, yr) + timedelta(days=_SEASON_SPAN_DAYS))
-            <= last
-        ]
-        if not sim_years:
-            logger.warning(
-                "No season fits entirely inside the weather record "
-                "(%s..%s); simulating all years anyway.", first.date(), last.date(),
-            )
-            return all_years
-        return sim_years
+        return season_years(self._planting_dates(), first, last)
+
+    def _n_rates(self) -> list[float | None]:
+        """Nitrogen rates to compare (kg N/ha), or ``[None]`` = the schedule as given."""
+        rates = getattr(self.config.MANAGEMENT, "n_rates", None)
+        return [float(r) for r in rates] if rates else [None]
+
+    def _rate_schedule(self, r_idx: int) -> list | None:
+        """Fertilizer schedule of rate *r_idx*, or None when no rates are set."""
+        rate = self._n_rates()[r_idx]
+        return None if rate is None else schedule_for_rate(
+            getattr(self.config.MANAGEMENT, "fertilizer_schedule", []), rate)
+
+    def _season_days(self) -> int:
+        """Sowing to maturity, for the season climate of the diagnosis."""
+        fn = getattr(self._template_model, "_get_maturity_days", None)
+        try:
+            return int(fn()) if fn else 120
+        except Exception:  # noqa: BLE001
+            return 120
 
     def _run_point_job(self, args: tuple, w_by_cell: dict, s_by_cell: dict) -> dict:
-        """One cell x window x season from the tables; never raises."""
-        pixel_idx, w_idx, yr, pdate_yr, y, x, cell_id = args
+        """One cell x window x season [x N rate] from the tables; never raises."""
+        pixel_idx, w_idx, yr, pdate_yr, y, x, r_idx, cell_id = args
         record: dict = {
-            "pixel_idx": pixel_idx, "window_idx": w_idx, "year": yr, "cell_id": cell_id,
-            "y": y, "x": x, "value": np.nan, "flag": 2, "error": "",
+            "pixel_idx": pixel_idx, "window_idx": w_idx, "rate_idx": r_idx, "year": yr,
+            "cell_id": cell_id, "y": y, "x": x, "value": np.nan, "flag": 2, "error": "",
         }
         try:
             w_full = w_by_cell.get(cell_id)
@@ -786,7 +825,8 @@ class SpatialCM:
                 record["error"] = "no-data pixel"
                 return record
 
-            self._simulate(record, pdate_yr, w_tab, s_tab, prep)
+            self._simulate(record, pdate_yr, w_tab, s_tab, prep,
+                           fertilizer=self._rate_schedule(r_idx))
         except Exception as exc:  # noqa: BLE001
             record["flag"] = 1
             record["error"] = f"slice: {type(exc).__name__}: {exc}"
@@ -804,7 +844,7 @@ class SpatialCM:
         Summary.OUT is run again on its own, so a failure cannot spread to the
         cell's other seasons. Never raises.
         """
-        pixel_idx, _, _, _, y, x, cell_id = cell_jobs[0]
+        pixel_idx, _, _, _, y, x, _, cell_id = cell_jobs[0]
         records: list[dict] = []
         treats: list[dict] = []
         record_mode = self._tav_amp_from_record()
@@ -812,10 +852,10 @@ class SpatialCM:
             w_full = w_by_cell.get(cell_id)
             s_tab = s_by_cell.get(cell_id)
             for args in cell_jobs:
-                _, w_idx, yr, pdate_yr, _, _, _ = args
-                rec = {"pixel_idx": pixel_idx, "window_idx": w_idx, "year": yr,
-                       "cell_id": cell_id, "y": y, "x": x, "value": np.nan, "flag": 2,
-                       "error": ""}
+                _, w_idx, yr, pdate_yr, _, _, r_idx, _ = args
+                rec = {"pixel_idx": pixel_idx, "window_idx": w_idx, "rate_idx": r_idx,
+                       "year": yr, "cell_id": cell_id, "y": y, "x": x, "value": np.nan,
+                       "flag": 2, "error": ""}
                 records.append(rec)
                 if w_full is None or s_tab is None:
                     rec["error"] = "no-data pixel"
@@ -832,24 +872,17 @@ class SpatialCM:
                     tav, amp = self._template_model.season_tav_amp(w_tab)
                 years = tuple(sorted(int(v) for v in w_tab["date"].dt.year.unique()))
                 treats.append({"rec": rec, "pdate": pdate_yr, "w": w_tab, "tav": tav,
-                               "amp": amp, "years": years, "key": (years, tav, amp)})
+                               "amp": amp, "years": years, "key": (years, tav, amp),
+                               "fert": self._rate_schedule(r_idx)})
         except Exception as exc:  # noqa: BLE001
             for rec in records:
                 rec["flag"], rec["error"] = 1, f"slice: {type(exc).__name__}: {exc}"
             return records
 
         # Group: a year's weather file must have one content in a run.
-        runs: list[dict] = []
-        for t in treats:
-            for run in runs:
-                if (len(run["t"]) < _MAX_TREATMENTS
-                        and all(run["years"].get(yy, t["key"]) == t["key"] for yy in t["years"])):
-                    break
-            else:
-                run = {"t": [], "years": {}}
-                runs.append(run)
-            run["t"].append(t)
-            run["years"].update({yy: t["key"] for yy in t["years"]})
+        runs = [{"t": [treats[i] for i in idx]}
+                for idx in group_treatments([(t["key"], t["years"]) for t in treats])]
+        with_rates = any(t["fert"] is not None for t in treats)
 
         retry: list[dict] = []
         cfg_job = self.config
@@ -861,9 +894,10 @@ class SpatialCM:
             model.setup_working_directory(f"px{pixel_idx}_batch{r:02d}")
             try:
                 groups = {t["key"]: (t["w"], t["tav"], t["amp"]) for t in run["t"]}
+                extra = {"ferts": [t["fert"] for t in run["t"]]} if with_rates else {}
                 model.prepare_batch(list(groups.values()), s_tab,
                                     [t["pdate"] for t in run["t"]], lat=y, lon=x,
-                                    elevation=0.0)
+                                    elevation=0.0, **extra)
                 model.run_simulation()
                 outs = model.collect_batch_outputs()
                 for k, t in enumerate(run["t"], start=1):
@@ -887,7 +921,8 @@ class SpatialCM:
             if record_mode:
                 prep["tav"], prep["amp"] = t["tav"], t["amp"]
             try:
-                self._simulate(t["rec"], t["pdate"], t["w"], s_tab, prep)
+                self._simulate(t["rec"], t["pdate"], t["w"], s_tab, prep,
+                               fertilizer=t["fert"])
             except Exception as exc:  # noqa: BLE001
                 t["rec"]["flag"], t["rec"]["error"] = 1, f"{type(exc).__name__}: {exc}"
         return records
@@ -902,22 +937,61 @@ class SpatialCM:
         save: bool,
         n_valid: pd.Series | None = None,
         min_soil_pixels: int = 0,
+        rates: list | None = None,
+        diagnosis: dict | None = None,
     ) -> SimulationResult:
-        """Grid the records, add the weights and district numbers, write."""
-        from ag_cube_cm.spatial.district import WEIGHTING, district_summary, rank_treatments
+        """Grid the records, add the weights and district numbers, write.
 
+        With N rates the yield, flag and district variables get an ``n_rate``
+        dimension (kg N/ha) and the rates are ranked like the windows. A window
+        or rate without ok cells in some season is not ranked (-1 in the
+        NetCDF, listed under ``district.unranked``) instead of failing.
+        """
+        from ag_cube_cm.spatial.district import (
+            WEIGHTING,
+            district_summary,
+            quality_gate,
+            rank_treatments,
+        )
+
+        rates = list(rates) if rates else [None]
+        with_rates = rates != [None]
         df = pd.DataFrame(records)
+        if "rate_idx" not in df:
+            df["rate_idx"] = 0
         weights = cells.set_index("cell_id")["inside_fraction"].astype(float)
         ok_df = df[df["flag"] == 0]
         mean_yield = float(ok_df["value"].dropna().mean()) if not ok_df.empty else None
         if mean_yield is not None and np.isnan(mean_yield):
             mean_yield = None
 
-        cube = self.reporter.build_yield_cube(
-            df, planting_dates=planting_dates, years=sim_years,
-            value_name=self.yield_variable, value_units=self.yield_units,
-            value_long_name=self.yield_long_name,
-        )
+        def _cube(sub: pd.DataFrame) -> xr.Dataset:
+            return self.reporter.build_yield_cube(
+                sub, planting_dates=planting_dates, years=sim_years,
+                value_name=self.yield_variable, value_units=self.yield_units,
+                value_long_name=self.yield_long_name,
+            )
+
+        if with_rates:
+            # Same y/x axes for every rate: grid each rate on the full set of
+            # cell coordinates, then stack.
+            parts = []
+            for r_idx in range(len(rates)):
+                sub = df[df["rate_idx"] == r_idx]
+                missing = df.drop_duplicates(["y", "x"])[["y", "x"]].merge(
+                    sub[["y", "x"]].drop_duplicates(), how="left", indicator=True)
+                missing = missing[missing["_merge"] == "left_only"]
+                if len(missing):
+                    pad = missing[["y", "x"]].assign(window_idx=0, year=sim_years[0],
+                                                     value=np.nan, flag=2)
+                    sub = pd.concat([sub, pad], ignore_index=True)
+                parts.append(_cube(sub))
+            cube = xr.concat(parts, dim="n_rate")
+            cube = cube.assign_coords(n_rate=[float(r) for r in rates])
+            cube["n_rate"].attrs.update({"long_name": "nitrogen rate", "units": "kg N/ha"})
+            cube = cube.transpose("n_rate", "planting_window", "year", "y", "x")
+        else:
+            cube = _cube(df)
 
         frac = np.full((cube.sizes["y"], cube.sizes["x"]), np.nan, dtype=np.float32)
         yi = {v: i for i, v in enumerate(cube["y"].values)}
@@ -930,7 +1004,8 @@ class SpatialCM:
                 cid[i, j] = row.cell_id
         cube["inside_fraction"] = (("y", "x"), frac, {
             "long_name": "fraction of the cell's area inside the boundary",
-            "units": "1"})
+            "units": "1",
+            "comment": "NaN = fill cell around the boundary, not part of the area"})
         if n_valid is not None and len(n_valid):
             nv = np.full(frac.shape, -1, dtype=np.int16)
             for row in cells.itertuples(index=False):
@@ -944,33 +1019,53 @@ class SpatialCM:
             "long_name": "cell id on the 0.05 deg reference grid (iy * n_lon + ix)",
             "comment": "-1 = no cell"})
 
-        summ = district_summary(df, weights)
-        ranks = rank_treatments(summ, "window_idx", "mean_weighted")
-        shape = (len(planting_dates), len(sim_years))
-        grids = {k: np.full(shape, np.nan) for k in
+        by = ("window_idx", "rate_idx", "year")
+        summ = district_summary(df, weights, by=by)
+        win_rank = rank_treatments(summ, "window_idx", "mean_weighted")
+        rate_rank = rank_treatments(summ, "rate_idx", "mean_weighted") if with_rates else None
+
+        nw, nr, ny = len(planting_dates), len(rates), len(sim_years)
+        grids = {k: np.full((nr, nw, ny), np.nan) for k in
                  ("mean_weighted", "mean_unweighted", "coverage")}
         yri = {yr: i for i, yr in enumerate(sim_years)}
         for row in summ.itertuples(index=False):
             for k in grids:
-                grids[k][int(row.window_idx), yri[int(row.year)]] = getattr(row, k)
+                grids[k][int(row.rate_idx), int(row.window_idx), yri[int(row.year)]] = \
+                    getattr(row, k)
+        dims = ("n_rate", "planting_window", "year") if with_rates else \
+            ("planting_window", "year")
+
+        def _g(k: str) -> np.ndarray:
+            return grids[k] if with_rates else grids[k][0]
+
         units = self.yield_units
-        cube["district_mean_weighted"] = (("planting_window", "year"),
-                                          grids["mean_weighted"],
-                                          {"long_name": f"district mean {self.yield_variable}, "
-                                                        "weighted by inside_fraction",
-                                           "units": units})
-        cube["district_mean_unweighted"] = (("planting_window", "year"),
-                                            grids["mean_unweighted"],
-                                            {"long_name": f"district mean {self.yield_variable}, "
-                                                          "unweighted", "units": units})
-        cube["district_coverage"] = (("planting_window", "year"), grids["coverage"], {
+        cube["district_mean_weighted"] = (dims, _g("mean_weighted"), {
+            "long_name": f"district mean {self.yield_variable}, weighted by inside_fraction",
+            "units": units})
+        cube["district_mean_unweighted"] = (dims, _g("mean_unweighted"), {
+            "long_name": f"district mean {self.yield_variable}, unweighted", "units": units})
+        cube["district_coverage"] = (dims, _g("coverage"), {
             "long_name": "share of the district's weight in cells with flag 0", "units": "1"})
-        rank = np.full(len(planting_dates), -1, dtype=np.int32)
-        for row in ranks.itertuples(index=False):
-            rank[int(row.window_idx)] = int(row.rank)
-        cube["window_rank_weighted"] = (("planting_window",), rank, {
-            "long_name": "sowing-window rank by weighted district mean over years "
-                         "(1 = highest)"})
+
+        def _rank_array(ranks: pd.DataFrame, col: str, n: int) -> np.ndarray:
+            arr = np.full(n, -1, dtype=np.int32)
+            for row in ranks.itertuples(index=False):
+                if pd.notna(row.rank):
+                    arr[int(getattr(row, col))] = int(row.rank)
+            return arr
+
+        rank_note = ("1 = highest mean over seasons of the weighted district mean; "
+                     "-1 = not ranked (no ok cell in at least one season)")
+        cube["window_rank_weighted"] = (("planting_window",),
+                                        _rank_array(win_rank, "window_idx", nw), {
+            "long_name": "sowing-window rank by weighted district mean over seasons"
+                         + (" and N rates" if with_rates else ""),
+            "comment": rank_note})
+        if with_rates:
+            cube["n_rate_rank_weighted"] = (("n_rate",),
+                                            _rank_array(rate_rank, "rate_idx", nr), {
+                "long_name": "N-rate rank by weighted district mean over seasons and "
+                             "sowing windows", "comment": rank_note})
         cube.attrs.update({
             "ag_cube_cm_mode": "on_demand",
             "cell_rule": cell_rule,
@@ -986,16 +1081,29 @@ class SpatialCM:
             nv_col = (n_valid if n_valid is not None and len(n_valid)
                       else pd.Series(dtype=float))
             csv["soil_n_valid"] = csv["cell_id"].map(nv_col).astype("Int64")
-            csv["planting_date"] = [str(_shift_year(planting_dates[w], yr))
-                                    for w, yr in zip(csv["window_idx"], csv["year"], strict=True)]
+            csv["planting_date"] = [
+                str(_window_date(planting_dates[w], planting_dates[0], yr))
+                for w, yr in zip(csv["window_idx"], csv["year"], strict=True)]
             csv = csv.rename(columns={"window_idx": "planting_window", "value":
                                       self.yield_variable})
-            csv = csv[["cell_id", "y", "x", "inside_fraction", "soil_n_valid",
-                       "planting_window",
-                       "planting_date", "year", self.yield_variable, "flag", "error"]]
-            csv.sort_values(["planting_window", "year", "cell_id"]).to_csv(
+            cols = ["cell_id", "y", "x", "inside_fraction", "soil_n_valid",
+                    "planting_window", "planting_date", "year", self.yield_variable,
+                    "flag", "error"]
+            if with_rates:
+                csv["n_rate_kg_ha"] = [rates[int(i)] for i in csv["rate_idx"]]
+                cols.insert(cols.index("year"), "n_rate_kg_ha")
+            sort = ["planting_window"] + (["n_rate_kg_ha"] if with_rates else []) + \
+                ["year", "cell_id"]
+            csv[cols].sort_values(sort).to_csv(
                 str(Path(out_path).with_suffix(".csv")), index=False)
 
+        def _ranks(ranks: pd.DataFrame, col: str) -> dict:
+            return {int(getattr(r, col)): int(r.rank) for r in ranks.itertuples(index=False)
+                    if pd.notna(r.rank)}
+
+        unranked = {"windows": {int(k): v for k, v in win_rank.attrs["unranked"].items()}}
+        if with_rates:
+            unranked["n_rates"] = {int(k): v for k, v in rate_rank.attrs["unranked"].items()}
         district = {
             "cell_rule": cell_rule,
             "soil_min_valid_pixels": int(min_soil_pixels),
@@ -1003,16 +1111,25 @@ class SpatialCM:
             if (n_valid is not None and min_soil_pixels > 0) else 0,
             "weighting": WEIGHTING,
             "n_cells": int(len(cells)),
+            "n_rates_kg_ha": [float(r) for r in rates] if with_rates else None,
             "per_window_year": [
-                {"planting_window": int(r.window_idx), "year": int(r.year),
+                {"planting_window": int(r.window_idx),
+                 "planting_date": str(planting_dates[int(r.window_idx)]),
+                 **({"n_rate_kg_ha": float(rates[int(r.rate_idx)])} if with_rates else {}),
+                 "year": int(r.year),
                  "mean_weighted": _round_or_none(r.mean_weighted, 1),
                  "mean_unweighted": _round_or_none(r.mean_unweighted, 1),
                  "coverage": _round_or_none(r.coverage, 4),
                  "n_ok": int(r.n_ok)}
                 for r in summ.itertuples(index=False)],
-            "window_rank": {int(r.window_idx): int(r.rank) for r in ranks.itertuples(index=False)
-                            if pd.notna(r.rank)},
+            "window_rank": _ranks(win_rank, "window_idx"),
+            **({"n_rate_rank": _ranks(rate_rank, "rate_idx")} if with_rates else {}),
+            "unranked": unranked,
+            "seasons_left_out_of_ranking": win_rank.attrs["seasons_left_out"],
+            "quality_gate": quality_gate(df, weights, getattr(self.config.CROP, "name", "")),
         }
+        if diagnosis is not None:
+            district["zero_yield"] = diagnosis
         errors = [e for e in df.loc[df["flag"] == 1, "error"].tolist() if e]
         result = SimulationResult(
             cube=cube, output_path=out_path, yield_variable=self.yield_variable,
@@ -1023,12 +1140,42 @@ class SpatialCM:
             n_planting_windows=len(planting_dates), years=list(sim_years),
             mean_yield=mean_yield, errors=errors, district=district,
         )
+        if unranked["windows"] or unranked.get("n_rates"):
+            logger.warning("Not ranked (no ok cell in some season): %s", unranked)
         logger.info(
             "Done: %d ok, %d failed, %d no-data; mean %s = %s (unweighted)",
             result.pixels_ok, result.pixels_failed, result.pixels_skipped,
             self.yield_variable, f"{mean_yield:.1f}" if mean_yield is not None else "n/a",
         )
         return result
+
+    def assemble_from_records(self, records_csv: str | Path | None = None,
+                              save: bool = True) -> SimulationResult:
+        """Redo ranking, gridding and writing from a run's saved records.
+
+        *records_csv* defaults to ``<output stem>_records.csv`` next to
+        ``SPATIAL_INFO.output_path``; the ``.json`` beside it holds the
+        planting dates, seasons, N rates and cells. No simulation is run and
+        no weather is read, so the zero-yield diagnosis is left out.
+        """
+        import json
+
+        path = Path(records_csv) if records_csv else records_path(
+            self.config.SPATIAL_INFO.output_path)
+        meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        df = pd.read_csv(path)
+        df = df.rename(columns={"planting_window": "window_idx", "n_rate_idx": "rate_idx"})
+        df["error"] = df["error"].fillna("")
+        records = df[["pixel_idx", "window_idx", "rate_idx", "year", "cell_id", "y", "x",
+                      "value", "flag", "error"]].to_dict("records")
+        cells = pd.DataFrame(meta["cells"])
+        n_valid = pd.Series({int(k): v for k, v in meta["soil_n_valid"].items()},
+                            dtype=float)
+        planting_dates = [date.fromisoformat(d) for d in meta["planting_dates"]]
+        return self._assemble_points(
+            records, cells, planting_dates, meta["years"], meta["cell_rule"], save,
+            n_valid if len(n_valid) else None, meta["soil_min_valid_pixels"],
+            rates=meta["n_rates"])
 
     # ------------------------------------------------------------------
     # Assembly
@@ -1101,14 +1248,168 @@ def _normalise_dims(ds: xr.Dataset) -> xr.Dataset:
     return ds.rename(rename) if rename else ds
 
 
+def _season_calendar_years(pdate: date) -> range:
+    """Calendar years of one season's weather: from the simulation start
+    (sowing - 30 days, the X-file SDATE) to sowing + 250 days.
+
+    Starting at the sowing year instead left a January sowing without the
+    December before it: DSSAT found no weather for its start date and failed
+    (rc=99) in every season.
+    """
+    start_yr = (pdate - timedelta(days=_SPINUP_DAYS)).year
+    harvest_yr = (pdate + timedelta(days=_SEASON_SLICE_DAYS)).year
+    return range(start_yr, harvest_yr + 1)
+
+
 def _season_rows(w_full: pd.DataFrame, year: int, pdate: date) -> pd.DataFrame:
     """A cell's weather table cut to one season: the table form of _slice_season."""
-    harvest_yr = (pdate + timedelta(days=_SEASON_SLICE_DAYS)).year
-    return w_full[w_full["date"].dt.year.isin(range(year, harvest_yr + 1))]
+    return w_full[w_full["date"].dt.year.isin(_season_calendar_years(pdate))]
 
 
 def _round_or_none(v: float, nd: int) -> float | None:
     return None if v is None or np.isnan(v) else round(float(v), nd)
+
+
+def _window_date(base_pd: date, first_pd: date, year: int) -> date:
+    """Sowing date of a window in the season named *year*.
+
+    Seasons are named by the year of the first window. A window that falls in
+    the next calendar year (planting_date 1 Feb + 23 x 15 days = 12 Jan) stays
+    in the next year: 12 Jan of *year* + 1. Shifting it to 12 Jan of *year*
+    put it eleven months before the season it belongs to.
+    """
+    return _shift_year(base_pd, year + (base_pd.year - first_pd.year))
+
+
+def season_years(planting_dates: list[date], first: pd.Timestamp,
+                 last: pd.Timestamp) -> list[int]:
+    """Seasons every window fits in (see SpatialCM._simulation_years_to).
+
+    Falls back to every year in the record when none fits, as before.
+    """
+    first, last = pd.Timestamp(first), pd.Timestamp(last)
+    first_pd, last_pd = planting_dates[0], planting_dates[-1]
+    all_years = list(range(int(first.year), int(last.year) + 1))
+    sim_years = [
+        yr for yr in all_years
+        if pd.Timestamp(_window_date(first_pd, first_pd, yr)
+                        - timedelta(days=_SPINUP_DAYS)) >= first.normalize()
+        and pd.Timestamp(_window_date(last_pd, first_pd, yr)
+                         + timedelta(days=_SEASON_SPAN_DAYS)) <= last
+    ]
+    if not sim_years:
+        logger.warning(
+            "No season fits entirely inside the weather record "
+            "(%s..%s); simulating all years anyway.", first.date(), last.date(),
+        )
+        return all_years
+    return sim_years
+
+
+def schedule_for_rate(schedule: list, rate: float) -> list:
+    """The fertilizer schedule of one N rate (kg N/ha).
+
+    The configured schedule gives the timing and the split: each event gets
+    ``rate x (its n_kg_ha / total n_kg_ha)``, or equal shares when the
+    schedule's N is all zero. P (and K) stay as given. Rate 0 with no P or K
+    is ``[]``, exactly a run without fertilizer.
+    """
+    sched = list(schedule or [])
+    if not sched:
+        raise ValueError("management.n_rates needs a fertilizer_schedule for the "
+                         "timing and split of the N")
+    total = sum(e.n_kg_ha for e in sched)
+    out = [e.model_copy(update={"n_kg_ha": round(
+        rate * ((e.n_kg_ha / total) if total > 0 else 1.0 / len(sched)), 3)})
+        for e in sched]
+    if rate == 0 and not any(e.p_kg_ha or getattr(e, "k_kg_ha", 0) for e in out):
+        return []
+    return out
+
+
+def group_treatments(items: list[tuple[Any, tuple[int, ...]]],
+                     max_size: int = _MAX_TREATMENTS) -> list[list[int]]:
+    """Split one cell's treatments into DSSAT runs.
+
+    *items* are ``(weather_key, calendar_years)`` per treatment. A run may
+    hold treatments whose yearly weather files agree (same key for every
+    shared year) and at most *max_size* of them. Returns the treatment
+    indices of each run, in order.
+    """
+    runs: list[dict] = []
+    for i, (key, years) in enumerate(items):
+        for run in runs:
+            if (len(run["t"]) < max_size
+                    and all(run["years"].get(yy, key) == key for yy in years)):
+                break
+        else:
+            run = {"t": [], "years": {}}
+            runs.append(run)
+        run["t"].append(i)
+        run["years"].update({yy: key for yy in years})
+    return [r["t"] for r in runs]
+
+
+def batch_runs_per_cell(planting_dates: list[date], sim_years: list[int],
+                        n_rates: int = 1) -> int:
+    """DSSAT runs one cell needs with batching (before any rerun of a lost
+    treatment). The weather key of a treatment is its calendar years: within
+    a cell the TAV/AMP are the record's, or the slice's, which the years fix."""
+    items = []
+    for pd_base in planting_dates:
+        for _ in range(n_rates):
+            for yr in sim_years:
+                yrs = tuple(_season_calendar_years(_window_date(pd_base, planting_dates[0], yr)))
+                items.append((yrs, yrs))
+    return len(group_treatments(items))
+
+
+RECORD_COLUMNS = ["cell_id", "y", "x", "inside_fraction", "soil_n_valid", "pixel_idx",
+                  "planting_window", "planting_date", "n_rate_idx", "n_rate_kg_ha", "year",
+                  "value", "flag", "error"]
+
+
+def records_path(output_path: str | Path) -> Path:
+    """``yield_<suffix>_records.csv`` next to the yield NetCDF."""
+    p = Path(output_path)
+    return p.with_name(p.stem + "_records.csv")
+
+
+def write_records(records: list[dict], cells: pd.DataFrame, planting_dates: list[date],
+                  sim_years: list[int], rates: list, cell_rule: str,
+                  n_valid: pd.Series | None, min_soil_pixels: int,
+                  output_path: str | Path) -> Path:
+    """Write the raw per-job records and what assembly needs to redo its work.
+
+    ``<stem>_records.csv``: one row per job. ``<stem>_records.json``: planting
+    dates, seasons, N rates, the cell rule and the soil threshold.
+    """
+    import json
+
+    path = records_path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame(records)
+    if "rate_idx" not in df:
+        df["rate_idx"] = 0
+    w = cells.set_index("cell_id")["inside_fraction"].astype(float)
+    df["inside_fraction"] = df["cell_id"].map(w)
+    nv = n_valid if n_valid is not None and len(n_valid) else pd.Series(dtype=float)
+    df["soil_n_valid"] = df["cell_id"].map(nv).astype("Int64")
+    df["n_rate_kg_ha"] = [rates[int(i)] for i in df["rate_idx"]]
+    df = df.rename(columns={"window_idx": "planting_window", "rate_idx": "n_rate_idx"})
+    df["planting_date"] = df["planting_date"].astype(str)
+    df[RECORD_COLUMNS].to_csv(path, index=False)
+    meta = {
+        "planting_dates": [str(d) for d in planting_dates],
+        "years": [int(y) for y in sim_years],
+        "n_rates": [None if r is None else float(r) for r in rates],
+        "cell_rule": cell_rule,
+        "soil_min_valid_pixels": int(min_soil_pixels),
+        "cells": cells[["cell_id", "lat", "lon", "inside_fraction"]].to_dict("list"),
+        "soil_n_valid": {int(k): int(v) for k, v in nv.items()},
+    }
+    path.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    return path
 
 
 def _shift_year(d: date, year: int) -> date:
@@ -1125,11 +1426,10 @@ def _slice_season(
     """Restrict a pixel's weather to the season starting in *year*."""
     try:
         times = pd.DatetimeIndex([pd.Timestamp(t) for t in ds[time_dim].values])
-        harvest_yr = (pdate + timedelta(days=_SEASON_SLICE_DAYS)).year
         # isin on DatetimeIndex.year returns a plain ndarray; calling .values on
         # it raised, the except below swallowed it, and every job got the whole
         # series -- DSSAT then ran one season per remaining weather year.
-        mask = np.asarray(times.year.isin(range(year, harvest_yr + 1)))
+        mask = np.asarray(times.year.isin(_season_calendar_years(pdate)))
         return ds.isel({time_dim: mask})
     except Exception:  # noqa: BLE001 — an unsliceable axis is not fatal
         return ds

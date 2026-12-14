@@ -478,6 +478,17 @@ class ManagementConfig(BaseModel):
             ),
         ),
     ]
+    n_rates: Annotated[
+        list[float] | None,
+        Field(
+            default=None,
+            description=(
+                "Nitrogen rates to compare (kg N/ha total), run as treatments of one "
+                "batched DSSAT run (on_demand). fertilizer_schedule gives the timing "
+                "and the split; each rate is shared out in its proportions."
+            ),
+        ),
+    ]
     template: Annotated[
         str | None,
         Field(
@@ -511,6 +522,17 @@ class ManagementConfig(BaseModel):
                 f"harvesting_date ({self.harvesting_date}) must be strictly after "
                 f"planting_date ({self.planting_date})."
             )
+        return self
+
+    @model_validator(mode="after")
+    def n_rates_need_a_schedule(self) -> ManagementConfig:
+        """N rates are split by the schedule's timing, so one must exist."""
+        if self.n_rates is not None:
+            if not self.n_rates or any(r < 0 for r in self.n_rates):
+                raise ValueError("n_rates must be a non-empty list of rates >= 0 kg N/ha")
+            if not self.fertilizer_schedule:
+                raise ValueError("n_rates needs a fertilizer_schedule: its events give the "
+                                 "timing and the split of each rate")
         return self
 
     @model_validator(mode="after")

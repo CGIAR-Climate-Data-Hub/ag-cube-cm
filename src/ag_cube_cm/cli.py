@@ -17,8 +17,9 @@ Three execution modes, selected by the ``mode`` key in the YAML config:
 
 Usage
 -----
-    ag-cube-cm run       CONFIG.yaml [--dry-run]
-    ag-cube-cm validate  CONFIG.yaml
+    ag-cube-cm run       CONFIG.yaml [--dry-run] [--summary-json]
+    ag-cube-cm validate  CONFIG.yaml | - [--no-estimate]
+    ag-cube-cm assemble  CONFIG.yaml [--records RECORDS.csv]
     ag-cube-cm template  with_cubes | full_pipeline | on_demand
 
 Entry point
@@ -81,6 +82,12 @@ class ManagementSpec(BaseModel):
     n_planting_windows: Annotated[int, Field(default=1, ge=1)]
     planting_window_days: Annotated[int, Field(default=14, ge=1)]
     fertilizer_schedule: Annotated[list[FertilizerEvent], Field(default_factory=list)]
+    n_rates: Annotated[
+        list[Annotated[float, Field(ge=0.0)]] | None,
+        Field(default=None, min_length=1, description=(
+            "N rates to compare (kg N/ha), as treatments of one run (on_demand); "
+            "fertilizer_schedule gives the timing and split of each rate")),
+    ]
 
     @model_validator(mode="after")
     def _sort_fert(self) -> ManagementSpec:
@@ -88,6 +95,9 @@ class ManagementSpec(BaseModel):
             self.fertilizer_schedule = sorted(
                 self.fertilizer_schedule, key=lambda e: e.days_after_planting
             )
+        if self.n_rates is not None and not self.fertilizer_schedule:
+            raise ValueError("management.n_rates needs a fertilizer_schedule: its events "
+                             "give the timing and the split of each rate")
         return self
 
 
@@ -197,17 +207,21 @@ def load_run_config(path: str | Path) -> BaseModel:
     pydantic.ValidationError
         If the YAML content does not match the expected schema.
     """
-    config_path = Path(path)
-    if not config_path.exists():
-        raise FileNotFoundError(f"Config file not found: {config_path}")
-
-    with open(config_path) as fh:
-        raw = yaml.safe_load(fh)
+    if str(path) == "-":                     # `ag-cube-cm validate -`: YAML on stdin
+        raw = yaml.safe_load(sys.stdin.read())
+    else:
+        config_path = Path(path)
+        if not config_path.exists():
+            raise FileNotFoundError(f"Config file not found: {config_path}")
+        with open(config_path) as fh:
+            raw = yaml.safe_load(fh)
 
     if not isinstance(raw, dict):
         raise ValueError(f"Config must be a YAML mapping, got {type(raw).__name__}")
 
     mode = raw.get("mode")
+    if mode in ("with_cubes", "full_pipeline") and (raw.get("management") or {}).get("n_rates"):
+        raise ValueError("management.n_rates is supported in mode: on_demand only")
     if mode == "with_cubes":
         return WithCubesConfig.model_validate(raw)
     if mode == "full_pipeline":
@@ -449,7 +463,9 @@ management:
   planting_date:        "2020-05-15"
   n_planting_windows:   3
   planting_window_days: 14
-  fertilizer_schedule:  []
+  fertilizer_schedule:  []   # e.g. [{days_after_planting: 5, n_kg_ha: 30},
+                             #       {days_after_planting: 30, n_kg_ha: 30}]
+  n_rates:              null # e.g. [0, 60, 120]: kg N/ha, one run, split as the schedule
 """
 
 
@@ -469,7 +485,11 @@ def main(verbose: bool) -> None:
 @click.argument("config", type=click.Path(exists=True, dir_okay=False))
 @click.option("--dry-run", is_flag=True,
               help="Validate config and print planned steps without executing.")
-def run(config: str, dry_run: bool) -> None:
+@click.option("--summary-json", is_flag=True,
+              help=("on_demand: validate (with the cost estimate), run, apply the quality "
+                    "gate and print one JSON summary on stdout (progress goes to stderr). "
+                    "Exit code 0 = gate passed, 2 = gate failed, 1 = error."))
+def run(config: str, dry_run: bool, summary_json: bool) -> None:
     """Run a simulation from CONFIG (YAML).
 
     Mode is determined by the 'mode' key inside the file:
@@ -484,8 +504,18 @@ def run(config: str, dry_run: bool) -> None:
     try:
         cfg = load_run_config(config)
     except (ValidationError, FileNotFoundError, ValueError) as exc:
+        if summary_json:
+            click.echo(json.dumps({"status": "error", "stage": "validate",
+                                   "message": str(exc)}, indent=1))
         click.echo(f"Config error: {exc}", err=True)
         sys.exit(1)
+
+    if summary_json:
+        if cfg.mode != "on_demand":
+            click.echo("--summary-json is for mode: on_demand", err=True)
+            sys.exit(1)
+        _run_summary_json(cfg, config)
+        return
 
     click.echo(f"Mode : {cfg.mode}")
     click.echo(f"Crop : {cfg.crop.name}  ({cfg.crop.cultivar})")
@@ -534,10 +564,72 @@ def run(config: str, dry_run: bool) -> None:
         sys.exit(1)
 
 
+def _run_summary_json(cfg: BaseModel, config: str) -> None:
+    """validate + estimate, run, gate, one JSON document on stdout."""
+    import contextlib
+
+    from ag_cube_cm.on_demand import _run_on_demand, build_summary, estimate, print_estimate
+
+    def err(msg: str) -> None:
+        click.echo(msg, err=True)
+
+    est = None
+    try:
+        est = estimate(cfg)
+        err(f"Config OK (on_demand) — {cfg.simulation.feature or cfg.area.bbox}")
+        print_estimate(est, echo=err)
+    except Exception as exc:  # noqa: BLE001 — the run itself will say what is wrong
+        err(f"Estimate unavailable: {type(exc).__name__}: {exc}")
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            result = _run_on_demand(cfg)
+    except Exception as exc:  # noqa: BLE001
+        click.echo(json.dumps({"status": "error", "stage": "run",
+                               "message": f"{type(exc).__name__}: {exc}",
+                               "estimate": est}, indent=1, default=str))
+        sys.exit(1)
+    if result.get("status") != "ok":
+        click.echo(json.dumps({**result, "estimate": est}, indent=1, default=str))
+        sys.exit(1)
+    summary = build_summary(cfg, result, est, config)
+    text = json.dumps(summary, indent=1, default=str)
+    out = Path(cfg.yield_path)
+    out.with_name(out.stem + "_summary.json").write_text(text, encoding="utf-8")
+    click.echo(text)
+    gate = summary.get("quality_gate") or {}
+    sys.exit(0 if gate.get("passed") else 2)
+
+
 @main.command()
 @click.argument("config", type=click.Path(exists=True, dir_okay=False))
-def validate(config: str) -> None:
-    """Validate a CONFIG file and print a summary without running anything."""
+@click.option("--records", "records_csv", default=None,
+              help="Records CSV (default: <output stem>_records.csv next to the NetCDF).")
+def assemble(config: str, records_csv: str | None) -> None:
+    """on_demand: redo ranking and outputs from a run's saved records (no simulation)."""
+    cfg = load_run_config(config)
+    if cfg.mode != "on_demand":
+        click.echo("assemble is for mode: on_demand", err=True)
+        sys.exit(1)
+    from ag_cube_cm.on_demand import assemble_on_demand
+
+    result = assemble_on_demand(cfg, records_csv)
+    click.echo(json.dumps(result, indent=1, default=str))
+
+
+@main.command()
+@click.argument("config", type=click.Path(exists=True, dir_okay=False, allow_dash=True))
+@click.option("--no-estimate", is_flag=True,
+              help="on_demand: skip the cell count and cost estimate (no network).")
+def validate(config: str, no_estimate: bool) -> None:
+    """Validate a CONFIG file and print a summary without running anything.
+
+    CONFIG may be '-' to read the YAML from stdin (nothing is written, so a plan
+    can be checked before the user confirms it).
+
+    For on_demand it also counts the cells (admin boundary, cached) and prints
+    jobs = cells x windows x N rates x seasons, the DSSAT runs and an estimated
+    time, with a warning above 10 minutes.
+    """
     from pydantic import ValidationError
 
     try:
@@ -564,6 +656,9 @@ def validate(config: str) -> None:
                    f"total N={total_n} kg/ha")
     else:
         click.echo("  Fert    : none (rainfed baseline)")
+    if getattr(cfg.management, "n_rates", None):
+        click.echo(f"  N rates : {cfg.management.n_rates} kg N/ha (treatments of one run, "
+                   "split as the schedule)")
 
     if cfg.mode == "with_cubes":
         click.echo(f"  Weather : {cfg.weather_path}")
@@ -575,6 +670,13 @@ def validate(config: str) -> None:
         click.echo(f"  Period  : {cfg.dates.start} -> {cfg.dates.end}")
         click.echo(f"  Climate : {cfg.climate}")
         click.echo(f"  OutDir  : {cfg.output_dir}")
+        if not no_estimate:
+            from ag_cube_cm.on_demand import estimate, print_estimate
+
+            try:
+                print_estimate(estimate(cfg))
+            except Exception as exc:  # noqa: BLE001 — offline, unknown admin name, ...
+                click.echo(f"  Estimate: unavailable ({type(exc).__name__}: {exc})")
     else:
         click.echo(f"  BBox    : {cfg.spatial.bbox}")
         click.echo(f"  Period  : {cfg.dates.start} -> {cfg.dates.end}")

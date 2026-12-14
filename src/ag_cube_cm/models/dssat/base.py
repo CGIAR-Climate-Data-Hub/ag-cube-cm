@@ -427,20 +427,28 @@ class DSSATModel(CropModel):
         self._write_xfile(lat, lon, [datetime.strptime(planting_date, '%Y-%m-%d')],
                           self._nyers)
 
-    def _write_xfile(self, lat: float, lon: float, pdates: list, nyers: int) -> None:
+    def _write_xfile(self, lat: float, lon: float, pdates: list, nyers: int,
+                     ferts: list | None = None) -> None:
         """Write the experiment file with one treatment per planting date.
 
         Every treatment has its own initial conditions, planting, fertiliser,
         harvest and simulation-control level (start 30 days before its
         sowing), and the field level of its start year's weather station. With
         a single date the file is the one-treatment file written before.
+
+        *ferts* gives each treatment its own fertilizer schedule (N rates);
+        None = the configured schedule for every treatment. A treatment with an
+        empty schedule is written exactly as an unfertilised run.
         """
         self.exp_filename = f"EXPS0001.{self.crop_code}X"
         file_path = self.working_dir / self.exp_filename
 
         maturity_days = self._get_maturity_days()
         fert_apps = getattr(self.config.MANAGEMENT, 'fertilizer_schedule', [])
-        has_fert = bool(fert_apps)
+        if ferts is None:
+            ferts = [fert_apps] * len(pdates)
+        if len(ferts) != len(pdates):
+            raise ValueError(f"{len(ferts)} fertilizer schedules for {len(pdates)} treatments")
         crop_module = self._CROPS_MODULES.get(self.crop, "MZCER")
 
         trts = []
@@ -474,7 +482,7 @@ class DSSATModel(CropModel):
             f.write("*TREATMENTS                        -------------FACTOR LEVELS------------\n")
             f.write("@N R O C TNAME.................... CU FL SA IC MP MI MF MR MC MT ME MH SM\n")
             for k, t in enumerate(trts, start=1):
-                mf = k if has_fert else 0
+                mf = k if ferts[k - 1] else 0
                 f.write(f"{k:2d} 1 1 0 {'Default':<25}{1:3d}{t['fl']:3d}{0:3d}{k:3d}{k:3d}"
                         f"{0:3d}{mf:3d}{0:3d}{0:3d}{0:3d}{0:3d}{k:3d}{k:3d}\n")
             f.write("\n")
@@ -525,8 +533,8 @@ class DSSATModel(CropModel):
             f.write("*FERTILIZERS (INORGANIC)\n")
             f.write("@F FDATE  FMCD  FACD  FDEP  FAMN  FAMP  FAMK  FAMC  FAMO  FOCD FERNAME\n")
             for k, t in enumerate(trts, start=1):
-                if has_fert:
-                    for fert in fert_apps:
+                if ferts[k - 1]:
+                    for fert in ferts[k - 1]:
                         dap   = getattr(fert, 'days_after_planting', 0)
                         fdate = (t["pdate"] + timedelta(days=dap)).strftime("%y%j")
                         n_amt = getattr(fert, 'n_kg_ha', 0.0)
@@ -547,8 +555,8 @@ class DSSATModel(CropModel):
             f.write("\n")
 
             f.write("*SIMULATION CONTROLS\n")
-            ferti_flag = "R" if has_fert else "N"
             for k, t in enumerate(trts, start=1):
+                ferti_flag = "R" if ferts[k - 1] else "N"
                 if k > 1:
                     f.write("\n")
                 f.write("@N GENERAL     NYERS NREPS START SDATE RSEED SNAME.................... SMODEL\n")
@@ -582,7 +590,8 @@ class DSSATModel(CropModel):
                 f.write(f"{k:2d} HA             -99   -99   100     0\n")
 
     def prepare_batch(self, weather_groups: list, soil: pd.DataFrame, pdates: list,
-                      lat: float, lon: float, elevation: float = -99.0) -> None:
+                      lat: float, lon: float, elevation: float = -99.0,
+                      ferts: list | None = None) -> None:
         """Write the inputs of one cell's batch: several sowings in one X-file.
 
         Parameters
@@ -595,6 +604,9 @@ class DSSATModel(CropModel):
             The cell's soil table.
         pdates : list of date
             One treatment per sowing date, in this order (TRNO 1..N).
+        ferts : list of fertilizer schedules | None
+            One schedule per treatment (N rates as treatments); None = the
+            configured schedule for all.
         """
         if not self.working_dir:
             raise RuntimeError("Working directory not setup. Call setup_working_directory() first.")
@@ -610,7 +622,7 @@ class DSSATModel(CropModel):
         if not df_sol.empty:
             self._write_sol(df_sol, lat, lon)
         # One season per treatment, as each unbatched job runs.
-        self._write_xfile(lat, lon, list(pdates), 1)
+        self._write_xfile(lat, lon, list(pdates), 1, ferts=ferts)
         self._batch_size = len(pdates)
 
     def collect_batch_outputs(self) -> dict[int, dict]:
