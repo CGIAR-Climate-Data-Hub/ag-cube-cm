@@ -25,6 +25,17 @@ import requests
 logger = logging.getLogger(__name__)
 
 _GEOBOUNDARIES_BASE = "https://www.geoboundaries.org/api/current/gbOpen"
+
+#: Pinned geoBoundaries release: the snapshot id in the release's download URLs
+#: (gbOpen build of 6 Nov 2026). Like the Zarr store revisions, a pinned
+#: release keeps a district's cells the same from one run to the next: the
+#: "current" release changes without notice (Huila ADM1: 698 cells with the
+#: Nov 2026 file cached earlier, 709 with this one). Change it deliberately:
+#: here (and in the other package's copy), or per run with the environment
+#: variable GEOBOUNDARIES_RELEASE (a snapshot id, or "current" = the live API).
+GEOBOUNDARIES_RELEASE = "1c423398df24ddf6e730b116567d2181c9782778d0459c3f3b76ca2f9f12b6bc"
+_SNAPSHOT_URL = ("https://www.geoboundaries.org/data/snapshots/{release}/gbOpen/{iso}/"
+                 "ADM{level}/geoBoundaries-{iso}-ADM{level}{suffix}.geojson")
 _REQUEST_TIMEOUT = 60
 
 
@@ -50,41 +61,62 @@ def _detail() -> str:
     return "full" if d == "full" else "simplified"
 
 
-def _geojson_url(country_code: str, adm_level: int) -> str:
-    """Return the GeoJSON download URL from the GeoBoundaries metadata endpoint."""
-    url = f"{_GEOBOUNDARIES_BASE}/{country_code.upper()}/ADM{adm_level}/"
-    logger.info("GeoBoundaries: fetching metadata from %s", url)
-    meta = _fetch_json(url)
-    geojson_url = ""
-    if _detail() == "simplified":
-        geojson_url = meta.get("simplifiedGeometryGeoJSON", "")
-    geojson_url = geojson_url or meta.get("gjDownloadURL", "")
-    if not geojson_url:
-        raise ValueError(
-            f"GeoBoundaries returned no GeoJSON download URL for "
-            f"{country_code} ADM{adm_level}. Response: {meta}"
-        )
-    return geojson_url
-
-
 def _cache_dir() -> Path:
     root = os.environ.get("AG_CUBE_CM_CACHE") or (Path.home() / ".cache" / "ag-cube-cm")
     return Path(root) / "boundaries"
 
 
-def _fetch_geojson_text(country_code: str, adm_level: int) -> str:
-    """Return the raw GeoJSON for one country and level, downloading it once.
+def boundary_release(override: str | None = None) -> str:
+    """The geoBoundaries release in use: *override*, else ``GEOBOUNDARIES_RELEASE``
+    from the environment, else the pinned :data:`GEOBOUNDARIES_RELEASE`.
+    ``"current"`` means the live API's release, resolved to its snapshot id."""
+    rel = (override or os.environ.get("GEOBOUNDARIES_RELEASE") or GEOBOUNDARIES_RELEASE).strip()
+    return rel
 
-    The file is kept on disk per country, level and detail, so a second run
-    (or a second process) reads it locally instead of downloading it again.
+
+def _resolve_release(rel: str, country_code: str, adm_level: int) -> str:
+    """Snapshot id for *rel*; ``current`` asks the metadata endpoint."""
+    if rel.lower() != "current":
+        return rel
+    meta = _fetch_json(f"{_GEOBOUNDARIES_BASE}/{country_code.upper()}/ADM{adm_level}/")
+    url = meta.get("gjDownloadURL", "")
+    marker = "/snapshots/"
+    if marker not in url:
+        raise ValueError(f"Cannot read the current geoBoundaries release from {url!r}")
+    return url.split(marker, 1)[1].split("/", 1)[0]
+
+
+def boundary_source(country_code: str, adm_level: int,
+                    release: str | None = None) -> dict[str, str]:
+    """Release id and download URL of one country's boundaries at one level."""
+    rel = _resolve_release(boundary_release(release), country_code, adm_level)
+    suffix = "_simplified" if _detail() == "simplified" else ""
+    iso = country_code.upper()
+    return {"release": rel, "detail": _detail(),
+            "url": _SNAPSHOT_URL.format(release=rel, iso=iso, level=adm_level, suffix=suffix)}
+
+
+@lru_cache(maxsize=32)
+def _fetch_geojson_text(country_code: str, adm_level: int, release: str | None = None) -> str:
+    """Return the raw GeoJSON for one country, level and release, downloading it once.
+
+    The file is kept on disk under a name that carries the release
+    (``COL_ADM1_simplified_1c423398df24.geojson``), so a different release is
+    a different file and a cached file can never stand in for another release.
     """
-    cached = _cache_dir() / f"{country_code.upper()}_ADM{adm_level}_{_detail()}.geojson"
+    src = boundary_source(country_code, adm_level, release)
+    cached = _cache_dir() / (f"{country_code.upper()}_ADM{adm_level}_{src['detail']}_"
+                             f"{src['release'][:12]}.geojson")
     if cached.is_file():
         logger.info("GeoBoundaries: using cached %s", cached)
         return cached.read_text(encoding="utf-8")
-    geojson_url = _geojson_url(country_code, adm_level)
-    logger.info("GeoBoundaries: downloading GeoJSON from %s", geojson_url)
-    resp = requests.get(geojson_url, timeout=_REQUEST_TIMEOUT)
+    logger.info("GeoBoundaries: downloading %s", src["url"])
+    resp = requests.get(src["url"], timeout=_REQUEST_TIMEOUT)
+    if resp.status_code == 404:
+        raise ValueError(
+            f"geoBoundaries release {src['release'][:12]} has no {country_code.upper()} "
+            f"ADM{adm_level} file ({src['url']}). Set GEOBOUNDARIES_RELEASE to another "
+            "snapshot id, or 'current'.")
     resp.raise_for_status()
     text = resp.text
     try:
@@ -98,20 +130,22 @@ def _fetch_geojson_text(country_code: str, adm_level: int) -> str:
 
 
 @lru_cache(maxsize=32)
-def _fetch_names_cached(country_code: str, adm_level: int) -> list[dict[str, Any]]:
+def _fetch_names_cached(country_code: str, adm_level: int,
+                        release: str | None = None) -> list[dict[str, Any]]:
     """Return only the feature properties (no geometry) for name lookups."""
-    geojson_data = json.loads(_fetch_geojson_text(country_code, adm_level))
+    geojson_data = json.loads(_fetch_geojson_text(country_code, adm_level, release))
     return [f["properties"] for f in geojson_data.get("features", [])]
 
 
 @lru_cache(maxsize=32)
-def _fetch_geojson_cached(country_code: str, adm_level: int) -> gpd.GeoDataFrame:
+def _fetch_geojson_cached(country_code: str, adm_level: int,
+                          release: str | None = None) -> gpd.GeoDataFrame:
     """Load the admin boundary GeoDataFrame for one country and level.
 
     The ``@lru_cache`` keeps the parsed frame for the session; the file itself
     is cached on disk by :func:`_fetch_geojson_text`.
     """
-    gdf = gpd.read_file(io.StringIO(_fetch_geojson_text(country_code, adm_level)))
+    gdf = gpd.read_file(io.StringIO(_fetch_geojson_text(country_code, adm_level, release)))
     logger.info(
         "GeoBoundaries: loaded %d features  columns=%s",
         len(gdf), list(gdf.columns),
@@ -127,6 +161,7 @@ def list_admin_units(
     country_code: str,
     adm_level: int = 2,
     name_column: str | None = None,
+    release: str | None = None,
 ) -> list[str]:
     """Return the names of all administrative units at a given level.
 
@@ -148,7 +183,7 @@ def list_admin_units(
     list[str]
         Sorted list of unit names.
     """
-    props = _fetch_names_cached(country_code, adm_level)
+    props = _fetch_names_cached(country_code, adm_level, release)
     if not props:
         return []
     col = name_column or _detect_name_column_from_props(props[0])
@@ -160,6 +195,7 @@ def get_admin_boundary(
     feature_name: str,
     adm_level: int = 2,
     name_column: str | None = None,
+    release: str | None = None,
 ) -> gpd.GeoDataFrame:
     """Return the boundary polygon for a single administrative unit.
 
@@ -175,6 +211,10 @@ def get_admin_boundary(
         Administrative level.  Default: 2 (district/department/county).
     name_column : str | None
         Column to match against.  Auto-detected when ``None``.
+    release : str | None
+        geoBoundaries snapshot id; ``None`` = the pinned release (or the
+        ``GEOBOUNDARIES_RELEASE`` environment variable). The release used is in
+        ``result.attrs["geoboundaries_release"]``.
 
     Returns
     -------
@@ -188,7 +228,7 @@ def get_admin_boundary(
         If no feature matches, or more than one feature matches and the
         match is ambiguous.
     """
-    gdf = _fetch_geojson_cached(country_code, adm_level)
+    gdf = _fetch_geojson_cached(country_code, adm_level, release)
     col = name_column or _detect_name_column(gdf)
 
     # Case-insensitive exact match first
@@ -224,7 +264,11 @@ def get_admin_boundary(
         country_code, feature_name,
         [round(v, 4) for v in result.total_bounds.tolist()],
     )
-    return result.reset_index(drop=True)
+    result = result.reset_index(drop=True)
+    src = boundary_source(country_code, adm_level, release)
+    result.attrs["geoboundaries_release"] = src["release"]
+    result.attrs["geoboundaries_url"] = src["url"]
+    return result
 
 
 def _detect_name_column_from_props(props: dict[str, Any]) -> str:

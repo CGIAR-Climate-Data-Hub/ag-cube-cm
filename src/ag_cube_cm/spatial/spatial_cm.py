@@ -162,6 +162,9 @@ class PointInputs:
     #: Run each cell's windows x seasons as treatments of one DSSAT run
     #: (models that implement ``prepare_batch``); per-cell yields are the same.
     batch: bool = False
+    #: Where the area's polygon came from (geoBoundaries release, URL, unit);
+    #: written to the NetCDF attributes and the district summary.
+    boundary: dict | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -759,7 +762,8 @@ class SpatialCM:
         out_path = self.config.SPATIAL_INFO.output_path if save else None
         if out_path:
             write_records(records, cells, planting_dates, sim_years, rates,
-                          inputs.cell_rule, n_valid, inputs.min_soil_pixels, out_path)
+                          inputs.cell_rule, n_valid, inputs.min_soil_pixels, out_path,
+                          boundary=inputs.boundary)
         from ag_cube_cm.spatial.district import zero_yield_diagnosis
 
         diagnosis = zero_yield_diagnosis(pd.DataFrame(records), cells, w_by_cell,
@@ -767,7 +771,7 @@ class SpatialCM:
         return self._assemble_points(records, cells, planting_dates, sim_years,
                                      inputs.cell_rule, save, n_valid,
                                      inputs.min_soil_pixels, rates=rates,
-                                     diagnosis=diagnosis)
+                                     diagnosis=diagnosis, boundary=inputs.boundary)
 
     def _simulation_years_to(self, first: pd.Timestamp, last: pd.Timestamp) -> list[int]:
         """Seasons every sowing window fits in, inside *first* .. *last*.
@@ -939,6 +943,7 @@ class SpatialCM:
         min_soil_pixels: int = 0,
         rates: list | None = None,
         diagnosis: dict | None = None,
+        boundary: dict | None = None,
     ) -> SimulationResult:
         """Grid the records, add the weights and district numbers, write.
 
@@ -1072,6 +1077,15 @@ class SpatialCM:
             "weighting": WEIGHTING,
             "soil_min_valid_pixels": int(min_soil_pixels),
         })
+        if boundary:
+            # Pinned like the Zarr revisions: which polygon chose the cells.
+            cube.attrs.update({
+                "boundary_source": str(boundary.get("source", "")),
+                "geoboundaries_release": str(boundary.get("release", "")),
+                "geoboundaries_url": str(boundary.get("url", "")),
+                "boundary_unit": f"{boundary.get('country_code', '')} "
+                                 f"ADM{boundary.get('adm_level', '')} {boundary.get('feature', '')}",
+            })
 
         out_path = self.config.SPATIAL_INFO.output_path if save else None
         if out_path:
@@ -1127,6 +1141,7 @@ class SpatialCM:
             "unranked": unranked,
             "seasons_left_out_of_ranking": win_rank.attrs["seasons_left_out"],
             "quality_gate": quality_gate(df, weights, getattr(self.config.CROP, "name", "")),
+            "boundary": boundary,
         }
         if diagnosis is not None:
             district["zero_yield"] = diagnosis
@@ -1175,7 +1190,7 @@ class SpatialCM:
         return self._assemble_points(
             records, cells, planting_dates, meta["years"], meta["cell_rule"], save,
             n_valid if len(n_valid) else None, meta["soil_min_valid_pixels"],
-            rates=meta["n_rates"])
+            rates=meta["n_rates"], boundary=meta.get("boundary"))
 
     # ------------------------------------------------------------------
     # Assembly
@@ -1378,7 +1393,7 @@ def records_path(output_path: str | Path) -> Path:
 def write_records(records: list[dict], cells: pd.DataFrame, planting_dates: list[date],
                   sim_years: list[int], rates: list, cell_rule: str,
                   n_valid: pd.Series | None, min_soil_pixels: int,
-                  output_path: str | Path) -> Path:
+                  output_path: str | Path, boundary: dict | None = None) -> Path:
     """Write the raw per-job records and what assembly needs to redo its work.
 
     ``<stem>_records.csv``: one row per job. ``<stem>_records.json``: planting
@@ -1407,6 +1422,7 @@ def write_records(records: list[dict], cells: pd.DataFrame, planting_dates: list
         "soil_min_valid_pixels": int(min_soil_pixels),
         "cells": cells[["cell_id", "lat", "lon", "inside_fraction"]].to_dict("list"),
         "soil_n_valid": {int(k): int(v) for k, v in nv.items()},
+        "boundary": boundary,
     }
     path.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     return path

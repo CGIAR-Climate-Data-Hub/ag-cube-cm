@@ -78,6 +78,13 @@ class AreaSpec(BaseModel):
     block_size: Annotated[
         int, Field(default=300, ge=1, description="Cells per block side, bounds memory")
     ]
+    boundary_release: Annotated[
+        str | None,
+        Field(default=None, description=(
+            "geoBoundaries release (snapshot id) for simulation.feature; null = the "
+            "release pinned in aggeodata (or the GEOBOUNDARIES_RELEASE environment "
+            "variable); 'current' = the live API. Recorded in the outputs.")),
+    ]
 
 
 class SoilPointsSpec(BaseModel):
@@ -285,8 +292,13 @@ def _cells(cfg: OnDemandConfig):  # noqa: ANN202
     grid = agpoints.grid_from_store("chirps")
     if sim.feature:
         return agpoints.cells_for_admin(grid, sim.country_code, sim.feature, sim.adm_level,
-                                        cfg.area.cell_rule)
+                                        cfg.area.cell_rule, **_release_kw(cfg))
     return agpoints.cells_in_polygon(grid, box(*cfg.area.bbox), cfg.area.cell_rule)
+
+
+def _release_kw(cfg: OnDemandConfig) -> dict:
+    """Pass the boundary release only when the config sets one."""
+    return {"release": cfg.area.boundary_release} if cfg.area.boundary_release else {}
 
 
 def _sim_yaml(cfg: OnDemandConfig) -> dict:
@@ -380,7 +392,7 @@ def _run_on_demand(cfg: OnDemandConfig, dry_run: bool = False) -> dict:
     grid = timed("grid", agpoints.grid_from_store, "chirps")
     if sim.feature:
         cells = timed("cells", agpoints.cells_for_admin, grid, sim.country_code, sim.feature,
-                      sim.adm_level, cfg.area.cell_rule)
+                      sim.adm_level, cfg.area.cell_rule, **_release_kw(cfg))
     else:
         from shapely.geometry import box
 
@@ -421,7 +433,7 @@ def _run_on_demand(cfg: OnDemandConfig, dry_run: bool = False) -> dict:
     inputs = PointInputs(cells=cells_df, weather=weather, soil=soil, end_date=end,
                          cell_rule=cfg.area.cell_rule,
                          min_soil_pixels=cfg.soil.min_valid_pixels,
-                         batch=cfg.batch)
+                         batch=cfg.batch, boundary=getattr(cells, "boundary", None))
 
     t0 = time.perf_counter()
     with _Model(cfg) as cm:
@@ -507,7 +519,8 @@ def build_summary(cfg: OnDemandConfig, result: dict, est: dict | None,
                  "adm_level": cfg.simulation.adm_level,
                  "cell_rule": district.get("cell_rule"),
                  "n_cells": result.get("n_cells"),
-                 "n_cells_thin_soil": district.get("n_cells_thin_soil")},
+                 "n_cells_thin_soil": district.get("n_cells_thin_soil"),
+                 "boundary": district.get("boundary")},
         "crop": {"name": cfg.crop.name, "cultivar": cfg.crop.cultivar},
         "seasons": result.get("years"),
         "end_date": result.get("end_date"),

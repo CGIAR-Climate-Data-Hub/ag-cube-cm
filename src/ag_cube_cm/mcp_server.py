@@ -105,6 +105,7 @@ def generate_config(
     ncores: int = 4,
     fertilizer_n_kg_ha: float = 0.0,
     fertilizer_p_kg_ha: float = 0.0,
+    fertilizer_n_rates: list[float] | None = None,
     feature: str | None = None,
     adm_level: int = 2,
     save_to: str | None = None,
@@ -129,6 +130,10 @@ def generate_config(
     ncores : int            Parallel threads.
     fertilizer_n_kg_ha : float  N applied at planting (kg/ha). 0 = no fertilizer.
     fertilizer_p_kg_ha : float  P applied at planting (kg/ha).
+    fertilizer_n_rates : list[float] | None  N rates to compare (kg N/ha), e.g.
+                            [0, 60, 120]: ONE config and ONE run, the rates as
+                            treatments (on_demand / run_points), applied 5 days
+                            after planting. Replaces fertilizer_n_kg_ha.
     feature : str | None    Admin unit to restrict the simulation to.
     adm_level : int         Admin level for the feature boundary (default 2).
     save_to : str | None    If given, writes the YAML to this file path.
@@ -145,7 +150,19 @@ def generate_config(
         )
 
         fert_block = ""
-        if fertilizer_n_kg_ha > 0 or fertilizer_p_kg_ha > 0:
+        if fertilizer_n_rates:
+            rates = [float(r) for r in fertilizer_n_rates]
+            if any(r < 0 for r in rates):
+                raise ValueError("fertilizer_n_rates must be >= 0")
+            # One event gives the timing; each rate is put on it in full.
+            fert_block = (
+                "  fertilizer_schedule:\n"
+                f"    - days_after_planting: 5\n"
+                f"      n_kg_ha: {max(rates) or 1.0}\n"
+                f"      p_kg_ha: {fertilizer_p_kg_ha}\n"
+                f"  n_rates: {rates}\n"
+            )
+        elif fertilizer_n_kg_ha > 0 or fertilizer_p_kg_ha > 0:
             fert_block = (
                 "  fertilizer_schedule:\n"
                 f"    - days_after_planting: 5\n"
